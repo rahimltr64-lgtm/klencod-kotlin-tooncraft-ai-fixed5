@@ -1,0 +1,310 @@
+//! Media on the session: the system's movie decoder given by the interface, movies taken in (Add
+//! Layer › Video), pictures and picture sequences (Add Layer › Image, Image Sequence), and keeping
+//! every video's pictures and its own sound coming from the decoder.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Weak};
+
+use tooncraft_engine::projfile::Kind;
+
+use crate::editor::video::{MovieFacts, VideoRefusal};
+use crate::library_import::{ImportFile, decode_picture};
+use crate::settings::Pref;
+use crate::video::{VideoDeck, VideoDecoder};
+use crate::{Session, Shared, State};
+
+/// The movie kinds Add Layer › Video offers (the system decodes them), as media types and as
+/// the endings of the files' names.
+#[uniffi::export]
+pub fn video_import_types() -> Vec<String> {
+    vec!["video/*".to_owned()]
+}
+
+#[uniffi::export]
+pub fn video_import_endings() -> Vec<String> {
+    ["mov", "mp4", "m4v"].iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// What is said when a movie isn't taken in: the alert's title and message.
+#[uniffi::export]
+pub fn video_refusal_text(why: VideoRefusal) -> Vec<String> {
+    let message = match why {
+        VideoRefusal::TooLarge => "Videos larger than 4096 × 4096 pixels can't be imported.",
+        VideoRefusal::Unreadable => "The file isn't a video that can be imported, or it is damaged.",
+    };
+    vec!["Import Failed".to_owned(), message.to_owned()]
+}
+
+/// The Add Layer › Image alert: its title and its buttons (Cancel last).
+#[uniffi::export]
+pub fn image_add_text() -> Vec<String> {
+    ["Import Image", "Import from Photos", "Import from Files", "Cancel"].iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// The session's media: the decoder's deck, and the videos whose sound is being read.
+#[derive(Debug)]
+pub(crate) struct Media {
+    pub deck: Arc<VideoDeck>,
+    sounds_asked: HashSet<String>,
+}
+
+impl Default for Media {
+    fn default() -> Media {
+        Media { deck: VideoDeck::new(), sounds_asked: HashSet::new() }
+    }
+}
+
+impl Media {
+    /// Gives every video its picture source and starts reading the sounds of videos not yet
+    /// read (each once), when there is a decoder.
+    pub(crate) fn keep(st: &mut State, shared: &Weak<Shared>) {
+        let deck = st.media.deck.clone();
+        if !deck.has_decoder() {
+            return;
+        }
+        let p = &mut st.editor.project;
+        for i in 0..p.videos.len() {
+            let Some(v) = p.videos.get(i).filter(|v| v.source.is_none()) else { continue };
+            let key = p.file.uuid(Kind::Object, v.id);
+            let source = deck.source(&key, v);
+            if let Some(v) = p.videos.get_mut(i) {
+                v.source = Some(source);
+            }
+        }
+        for (sound, key, bytes) in st.editor.video_sounds_to_decode() {
+            if !st.media.sounds_asked.insert(key.clone()) {
+                continue;
+            }
+            let (deck, shared) = (deck.clone(), shared.clone());
+            let spawned = std::thread::Builder::new().name("video sound".into()).spawn(move || {
+                let Some(samples) = deck.sound_of(&key, &bytes) else { return };
+                let pcm = samples.pcm();
+                if let Some(s) = shared.upgrade() {
+                    let mut st = s.state.lock();
+                    st.editor.sound_decoded(sound, pcm);
+                    s.wake.notify_all();
+                }
+            });
+            if spawned.is_err() {
+                log::warn!("couldn't start reading a video's sound");
+            }
+        }
+    }
+}
+
+#[uniffi::export]
+impl Session {
+    /// The system's movie decoder, and the folder movies are written to for it.
+    pub fn set_video_decoder(&self, decoder: Arc<dyn VideoDecoder>, folder: String) {
+        let weak = Arc::downgrade(&self.shared);
+        self.with(|st| {
+            st.media.deck.set_decoder(decoder, PathBuf::from(folder));
+            let ready = weak.clone();
+            st.media.deck.on_ready(move || {
+                if let Some(s) = ready.upgrade() {
+                    s.state.lock().editor.media_changed();
+                    s.wake.notify_all();
+                }
+            });
+        });
+    }
+
+    /// How much memory the device had free when the app started (bytes): under 2 GB, a movie over
+    /// 2000 pixels on a side counts as two against Video Decoding Memory Usage.
+    pub fn set_device_memory(&self, available: u64) {
+        self.with(|st| st.media.deck.set_low_memory(available < crate::video::LOW_MEMORY));
+    }
+
+    /// Whether pictures of videos are being decoded (the interface draws again until none are).
+    pub fn videos_busy(&self) -> bool {
+        self.with(|st| st.media.deck.busy())
+    }
+
+    /// Add Layer › Video: the movie at `path` (named `name`) taken in, as the system reads it,
+    /// and put into the open clip. None when done, else why not.
+    pub fn import_video(&self, name: String, path: String) -> Option<VideoRefusal> {
+        let started = std::time::Instant::now();
+        let what = format!("a {} movie", crate::applog::work::kind_of(&name));
+        let refused = self.import_video_at(&name, &path);
+        let ms = started.elapsed().as_millis();
+        match refused {
+            None => crate::applog::work::told("import", false, &format!("{what} taken in in {ms} ms")),
+            Some(why) => crate::applog::work::told("import", true, &format!("{what} refused ({ms} ms): {why:?}")),
+        }
+        refused
+    }
+}
+
+impl Session {
+    /// [`Session::import_video`]'s work.
+    fn import_video_at(&self, name: &str, path: &str) -> Option<VideoRefusal> {
+        let path = path.to_owned();
+        let decoder = self.with(|st| st.media.deck.decoder());
+        let Some(facts) = decoder.and_then(|d| d.probe(path.clone())) else { return Some(VideoRefusal::Unreadable) };
+        if facts.width > tooncraft_engine::video::MAX_SIDE || facts.height > tooncraft_engine::video::MAX_SIDE {
+            return Some(VideoRefusal::TooLarge);
+        }
+        let Ok(bytes) = std::fs::read(&path) else { return Some(VideoRefusal::Unreadable) };
+        let movie = MovieFacts {
+            size: (facts.width, facts.height),
+            fps: facts.fps as f32,
+            duration: facts.duration,
+            sound: facts.has_sound,
+        };
+        self.edit(|e| e.import_video(name, bytes, movie)).err()
+    }
+}
+
+#[uniffi::export]
+impl Session {
+    /// Add Layer › Image: picture `bytes` (named `name`) put into the open clip, as Settings'
+    /// Import Images as Symbols says; an SVG file's shapes as path layers in the selected row's
+    /// drawing (see `editor::svg_import`). False when it isn't a picture or an SVG read.
+    pub fn import_image(&self, name: String, bytes: Vec<u8>) -> bool {
+        let what = format!("a {} picture ({} KB)", crate::applog::work::kind_of(&name), bytes.len() / 1024);
+        let done = if crate::editor::svg_import::is_svg(&name, &bytes) {
+            self.edit(|e| e.import_svg(&name, &bytes).is_ok())
+        } else {
+            match decode_picture(&bytes) {
+                Ok(picture) => self.with(|st| {
+                    let as_symbol = st.prefs.on(Pref::ImagesAsSymbols);
+                    st.editor.import_image(&name, &picture, as_symbol)
+                }),
+                Err(e) => {
+                    crate::applog::work::told("import", true, &format!("{what} couldn't be read: {e}"));
+                    return false;
+                }
+            }
+        };
+        crate::applog::work::told(
+            "import",
+            !done,
+            &format!("{what} {}", if done { "taken in" } else { "not taken in" }),
+        );
+        done
+    }
+
+    /// Add Layer › Image Sequence: the pictures and SVG files among `files` on a new row, one a
+    /// frame in their names' order. How many were put in.
+    pub fn import_image_sequence(&self, files: Vec<ImportFile>) -> u32 {
+        use crate::editor::video::SequenceFile;
+        let mut items: Vec<(String, SequenceFile)> = files
+            .into_iter()
+            .filter_map(|f| {
+                if crate::editor::svg_import::is_svg(&f.name, &f.bytes) {
+                    return Some((f.name, SequenceFile::Svg(f.bytes)));
+                }
+                decode_picture(&f.bytes).ok().map(|p| (f.name, SequenceFile::Picture(p)))
+            })
+            .collect();
+        let read = items.len();
+        let put = self.edit(|e| e.import_image_sequence(&mut items));
+        crate::applog::work::told(
+            "import",
+            put == 0,
+            &format!("an image sequence: {read} pictures read, {put} put in"),
+        );
+        put
+    }
+
+    /// Waits up to `ms` milliseconds for the pictures of videos the current frame shows to be
+    /// decoded (a still picture made of the editor, as a snapshot is). Whether they all were.
+    pub fn settle_videos(&self, ms: u32) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(u64::from(ms));
+        loop {
+            if !self.with(|st| st.editor.videos_pending()) {
+                return true;
+            }
+            if std::time::Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Whether the selected row is a video row (no drawings: the frames bar's drawing buttons hide).
+    pub fn video_selected(&self) -> bool {
+        self.edit(|e| e.video_selected())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sound_api::SoundSamples;
+    use crate::video::{VideoFacts, VideoPicture};
+
+    /// Movies of 8 × 6 pixels, a second at 10 fps with sound, each picture red by its time and
+    /// green; "big" ones 4100 wide; "bad" ones not movies.
+    struct Painted;
+
+    impl VideoDecoder for Painted {
+        fn probe(&self, path: String) -> Option<VideoFacts> {
+            if path.contains("bad") {
+                return None;
+            }
+            let width = if path.contains("big") { 4100 } else { 8 };
+            Some(VideoFacts { width, height: 6, fps: 10.0, duration: 1.0, has_sound: true })
+        }
+
+        fn picture(&self, _path: String, seconds: f64) -> Option<VideoPicture> {
+            let red = (seconds * 100.0).round() as u8;
+            Some(VideoPicture { width: 8, height: 6, pixels: [red, 200, 0, 255].repeat(48) })
+        }
+
+        fn sound(&self, _path: String) -> Option<SoundSamples> {
+            let level = 16_384i16.to_le_bytes();
+            Some(SoundSamples { rate: 44_100, channels: 1, samples: level.repeat(44_100) })
+        }
+
+        fn close(&self, _path: String) {}
+    }
+
+    fn movie(name: &str) -> String {
+        let dir = std::env::temp_dir().join(format!("tooncraft-session-videos-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(name);
+        let _ = std::fs::write(&path, b"movie");
+        path.to_string_lossy().into_owned()
+    }
+
+    fn session() -> Arc<Session> {
+        let s = Session::new();
+        let folder = std::env::temp_dir().join(format!("tooncraft-session-decoded-{}", std::process::id()));
+        s.set_video_decoder(Arc::new(Painted), folder.to_string_lossy().into_owned());
+        s
+    }
+
+    #[test]
+    fn a_movie_taken_in_shows_on_the_canvas_and_its_sound_is_read_from_it() {
+        let s = session();
+        assert_eq!(s.import_video("walk.mov".into(), movie("walk.mov")), None);
+        s.go_to_frame(4);
+        assert!(s.settle_videos(5000));
+        // the symbol row's picture: frame 4 at 24 fps is 0.125 s into the clip at its own 10 fps:
+        // its frame 2, the movie's picture 1 (0.1 s in)
+        let px = s.edit(|e| e.clip().map(|c| c.layers[0].drawings[0].layers[0].pixels.pixel(2, 2)));
+        assert_eq!(px, Some([10, 200, 0, 255]));
+        // the sound read from the movie in the background, then heard through the symbol
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let read = || s.edit(|e| e.project.sounds.iter().any(|x| x.video.is_some() && x.pcm.is_some()));
+        while !read() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(read());
+        let heard = s.edit(|e| e.clip().map(|c| crate::sound::pieces(&e.project, c).len()));
+        assert_eq!(heard, Some(1));
+    }
+
+    #[test]
+    fn a_file_that_isnt_a_movie_or_is_too_large_is_refused() {
+        let s = session();
+        assert_eq!(s.import_video("bad.txt".into(), movie("bad.txt")), Some(VideoRefusal::Unreadable));
+        assert_eq!(s.import_video("big.mov".into(), movie("big.mov")), Some(VideoRefusal::TooLarge));
+        let missing = std::env::temp_dir().join("tooncraft-no-such-movie.mov").to_string_lossy().into_owned();
+        assert_eq!(s.import_video("x.mov".into(), missing), Some(VideoRefusal::Unreadable));
+        assert!(s.edit(|e| e.project.videos.is_empty()));
+        assert_eq!(video_refusal_text(VideoRefusal::TooLarge).len(), 2);
+    }
+}

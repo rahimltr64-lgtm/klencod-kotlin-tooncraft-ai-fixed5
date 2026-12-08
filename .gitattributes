@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+*.jar binary
+*.png binary
+*.webp binary
+*.ttf binary
+*.ico binary
+*.wav binary
+*.craft-plugin binary
+*.tooncraft-plugin binary
+*.procraft-plugin binary
+*.wasm binary

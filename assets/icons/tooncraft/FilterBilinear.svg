@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <!-- FilterBilinear: a square fading smoothly from solid at the left to faint at the right. ToonCraft contributors, original work, MIT OR Apache-2.0 -->
+  <path d="M4.600 3L4.288 3.031L3.988 3.122L3.711 3.270L3.469 3.469L3.270 3.711L3.122 3.988L3.031 4.288L3 4.600L3 19.400L3.031 19.712L3.122 20.012L3.270 20.289L3.469 20.531L3.711 20.730L3.988 20.878L4.288 20.969L4.600 21L6 21L6 3Z" fill="#fff" fill-rule="evenodd"/>
+  <path d="M6 3L6 21L9 21L9 3Z" fill="#fff" fill-rule="evenodd" fill-opacity="0.85"/>
+  <path d="M9 3L9 21L12 21L12 3Z" fill="#fff" fill-rule="evenodd" fill-opacity="0.7"/>
+  <path d="M12 3L12 21L15 21L15 3Z" fill="#fff" fill-rule="evenodd" fill-opacity="0.55"/>
+  <path d="M15 3L15 21L18 21L18 3Z" fill="#fff" fill-rule="evenodd" fill-opacity="0.4"/>
+  <path d="M18 3L18 21L19.400 21L19.712 20.969L20.012 20.878L20.289 20.730L20.531 20.531L20.730 20.289L20.878 20.012L20.969 19.712L21 19.400L21 4.600L20.969 4.288L20.878 3.988L20.730 3.711L20.531 3.469L20.289 3.270L20.012 3.122L19.712 3.031L19.400 3Z" fill="#fff" fill-rule="evenodd" fill-opacity="0.25"/>
+</svg>

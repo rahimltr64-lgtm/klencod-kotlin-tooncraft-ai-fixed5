@@ -1,0 +1,287 @@
+use super::*;
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("tooncraft-brushes-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn names(lib: &BrushLibrary) -> Vec<&str> {
+    lib.collections.iter().map(|c| c.name.as_str()).collect()
+}
+
+fn at(lib: &BrushLibrary, name: &str) -> usize {
+    lib.collections.iter().position(|c| c.name == name).unwrap_or_else(|| panic!("{name}"))
+}
+
+const STOCK: [&str; 8] = ["Sketch", "Ink", "Paint", "Vectors", "Pixels", "Airbrushes", "Watercolors", "Fills"];
+
+#[test]
+fn the_default_library_has_the_stock_sets_then_our_brushes_from_before_with_unique_ids() {
+    let lib = BrushLibrary::defaults();
+    let mut all = STOCK.to_vec();
+    all.push(LEGACY_NAME);
+    assert_eq!(names(&lib), all);
+    let mut ids = std::collections::HashSet::new();
+    for c in &lib.collections {
+        assert!(!c.brushes.is_empty());
+        assert!(BrushLibrary::is_shipped_collection(&c.id), "{}", c.id);
+        for b in &c.brushes {
+            assert!(ids.insert(b.id.clone()), "{}", b.id);
+            assert_eq!(b.clone().clamped(), *b, "{} is out of range", b.id);
+            assert!(tooncraft_engine::brush::textures::find(&b.shape).is_some(), "{}", b.id);
+            assert!(tooncraft_engine::brush::textures::find(&b.grain).is_some(), "{}", b.id);
+            assert_eq!(BrushLibrary::factory(&b.id).as_ref(), Some(b));
+        }
+    }
+    for id in [DEFAULT_BRUSH, DEFAULT_ERASER, DEFAULT_SMUDGE] {
+        assert!(lib.find(id).is_some(), "{id}");
+    }
+    // the Legacy collection holds our five collections' brushes from before, whole, in their order
+    let legacy = &lib.collections[at(&lib, LEGACY_NAME)];
+    assert_eq!(legacy.id, LEGACY_COLLECTION);
+    let before: Vec<BrushSettings> = legacy::collections().into_iter().flat_map(|c| c.brushes).collect();
+    assert_eq!(legacy.brushes, before);
+    assert_eq!(legacy.brushes.len(), 22);
+    let pressure = legacy.brushes.iter().find(|b| b.id == "tooncraft.brush.pressure_round").unwrap();
+    assert_eq!(
+        (pressure.size_pressure, pressure.spacing, pressure.max_size, pressure.default_size),
+        (0.8, 0.1, 512.0, 0.1)
+    );
+    // the brush tool's default: the tapered round, its settings each within 3 % of that brush's
+    let (c, i) = lib.find(DEFAULT_BRUSH).unwrap();
+    let b = lib.get(c, i).unwrap();
+    assert_eq!((lib.collections[c].name.as_str(), b.name.as_str()), ("Paint", "Tapered Round"));
+    for (now, before) in
+        [(b.size_pressure, 0.8), (b.spacing, 0.1), (b.smoothing, 0.1), (b.max_size, 512.0), (b.default_size, 0.1)]
+    {
+        assert!((now / before - 1.0).abs() <= 0.03, "{now} against {before}");
+    }
+}
+
+#[test]
+fn the_library_keeps_changes_in_its_folder() {
+    let dir = temp("kept");
+    assert_eq!(BrushLibrary::load_kept(&dir), (BrushLibrary::defaults(), false));
+    let mut lib = BrushLibrary::defaults();
+    lib.get_mut(0, 0).unwrap().spacing = 0.5;
+    lib.collections.swap(0, 1);
+    lib.save(&dir).unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("library.json")).unwrap()).unwrap();
+    assert_eq!(list["v"], serde_json::json!(LIBRARY_VERSION));
+    assert_eq!(BrushLibrary::load_kept(&dir), (lib.clone(), false));
+    // a damaged brush file falls back to ours
+    let first = lib.get(1, 0).unwrap().id.clone();
+    std::fs::write(dir.join(file_name(&first, "tsbrush")), b"{not json").unwrap();
+    let back = BrushLibrary::load(&dir);
+    assert_eq!(back.get(1, 0), BrushLibrary::factory(&first).as_ref());
+    // a missing collection file falls back to ours too
+    std::fs::remove_file(dir.join(file_name(LEGACY_COLLECTION, "tsbrushes"))).unwrap();
+    let back = BrushLibrary::load(&dir);
+    assert_eq!(back.collections.last().map(|c| c.brushes.len()), Some(22));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn brushes_and_collections_are_made_copied_renamed_and_deleted_but_ours_kept() {
+    let mut lib = BrushLibrary::defaults();
+    let paint = at(&lib, "Paint");
+    let n = lib.collections[paint].brushes.len();
+    assert_eq!(lib.new_brush(paint), Some(0));
+    let made = lib.get(paint, 0).unwrap().clone();
+    assert_eq!((made.name.as_str(), made.spacing), (UNNAMED, 0.1));
+    assert_eq!(lib.collections[paint].brushes.len(), n + 1);
+    // a copy keeps the name with an id of its own, right after
+    assert_eq!(lib.duplicate_brush(paint, 0), Some(1));
+    assert_eq!(lib.get(paint, 1).unwrap().name, UNNAMED);
+    assert_ne!(lib.get(paint, 1).unwrap().id, made.id);
+    assert!(lib.rename_brush(paint, 1, "  Mine "));
+    assert!(!lib.rename_brush(paint, 1, "   "));
+    assert_eq!(lib.get(paint, 1).unwrap().name, "Mine");
+    assert!(lib.delete_brush(paint, 1));
+    // ours (stock and from before) can't be deleted, only put back as they ship
+    for id in [DEFAULT_BRUSH, "tooncraft.brush.pressure_round"] {
+        let ours = lib.find(id).unwrap();
+        let shipped = lib.get(ours.0, ours.1).unwrap().spacing;
+        assert!(!lib.delete_brush(ours.0, ours.1));
+        lib.get_mut(ours.0, ours.1).unwrap().spacing = 0.9;
+        assert!(lib.reset_brush(ours.0, ours.1));
+        assert_eq!(lib.get(ours.0, ours.1).unwrap().spacing, shipped);
+    }
+    assert!(!lib.reset_brush(paint, 0));
+    // collections
+    assert_eq!(lib.new_collection(), 0);
+    assert_eq!(lib.collections[0].name, UNNAMED);
+    assert!(lib.rename_collection(0, "Set"));
+    let paint = at(&lib, "Paint");
+    assert_eq!(lib.duplicate_collection(paint), Some(0));
+    assert_eq!(lib.collections[0].name, "Paint");
+    assert_ne!(lib.collections[0].brushes[1].id, lib.collections[paint + 1].brushes[1].id);
+    assert!(lib.delete_collection(0));
+    assert!(!lib.delete_collection(1), "Sketch ships with the app");
+    assert!(!lib.delete_collection(lib.collections.len() - 1), "so does Legacy");
+    assert!(lib.delete_collection(0));
+    assert_eq!(lib.collections.len(), 9);
+}
+
+#[test]
+fn imported_brushes_and_collections_land_with_ids_of_their_own() {
+    let mut lib = BrushLibrary::defaults();
+    let b = lib.get(0, 0).unwrap().clone();
+    let one = pack::Pack { brushes: vec![b.clone()], ..pack::Pack::default() };
+    assert_eq!(lib.import(one, "x", 1, false), Some((1, 0)));
+    assert_eq!(lib.get(1, 0).unwrap().name, b.name);
+    assert_ne!(lib.get(1, 0).unwrap().id, b.id);
+    // a collection from the common image editors' file goes on top
+    let set =
+        pack::Pack { collection: Some(String::new()), brushes: vec![b.clone(), b.clone()], ..pack::Pack::default() };
+    assert_eq!(lib.import(set, "Inks", 1, true), Some((0, 0)));
+    assert_eq!((lib.collections[0].name.as_str(), lib.collections[0].brushes.len()), ("Inks", 2));
+    assert_ne!(lib.collections[0].brushes[0].id, lib.collections[0].brushes[1].id);
+    // one from a brush or collection file at the end, as the app puts it
+    let n = lib.collections.len();
+    let shared = pack::Pack { collection: Some("Shared".into()), brushes: vec![b], ..pack::Pack::default() };
+    assert_eq!(lib.import(shared, "file", 0, false), Some((n, 0)));
+    assert_eq!(lib.collections[n].name, "Shared");
+    assert_eq!(lib.import(pack::Pack::default(), "", 0, false), None);
+}
+
+#[test]
+fn the_folder_lets_go_of_brushes_no_longer_in_the_library() {
+    let dir = temp("gone");
+    let mut lib = BrushLibrary::defaults();
+    lib.new_brush(0);
+    let id = lib.get(0, 0).unwrap().id.clone();
+    lib.save(&dir).unwrap();
+    assert!(dir.join(file_name(&id, "tsbrush")).exists());
+    assert!(lib.delete_brush(0, 0));
+    std::fs::write(dir.join("notes.txt"), b"keep me").unwrap();
+    lib.save(&dir).unwrap();
+    assert!(!dir.join(file_name(&id, "tsbrush")).exists());
+    assert!(dir.join("notes.txt").exists());
+    assert_eq!(BrushLibrary::load(&dir), lib);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_library_kept_before_the_stock_sets_takes_them_and_keeps_every_brush_of_the_users() {
+    let dir = temp("earlier");
+    // the user's own collection on top (with a brush of theirs and a copy of one of ours), Inking
+    // renamed, Painting with a brush of theirs added, Pencil changed, Texture's order changed
+    let mut before = legacy::collections();
+    let mut mine = BrushSettings::new_brush();
+    mine.id = "5d1c0d9e-0f4b-4d5e-9e1e-3d3c2b1a0f9e".into();
+    mine.name = "My Brush".into();
+    mine.spacing = 0.33;
+    let mut copy = before[0].brushes[1].clone();
+    copy.id = "a1b2c3d4-e5f6-4a5b-8c7d-9e0f1a2b3c4d".into();
+    before.insert(
+        0,
+        Collection {
+            id: "0f6e5d4c-3b2a-4190-8f7e-6d5c4b3a2918".into(),
+            name: "Mine".into(),
+            icon: USER_COLLECTION_ICON,
+            brushes: vec![mine.clone(), copy.clone()],
+        },
+    );
+    before[2].name = "My Inks".into();
+    let mut added = BrushSettings::new_brush();
+    added.id = "9f8e7d6c-5b4a-4392-8a1b-0c9d8e7f6a5b".into();
+    added.name = "Added".into();
+    before[3].brushes.insert(0, added.clone());
+    before[1].brushes[0].spacing = 0.27;
+    before[5].brushes.reverse();
+    keep_as_earlier(&dir, &before);
+
+    let (lib, earlier) = BrushLibrary::load_kept(&dir);
+    assert!(earlier);
+    // the user's collections where they were, then the stock sets, then Legacy
+    let mut want = vec!["Mine", "My Inks", "Painting"];
+    want.extend(STOCK);
+    want.push(LEGACY_NAME);
+    assert_eq!(names(&lib), want);
+    assert_eq!(lib.collections[0].brushes, vec![mine, copy]);
+    assert_eq!(lib.collections[1].brushes, before[2].brushes);
+    assert_eq!(lib.collections[2].brushes, before[3].brushes);
+    assert_eq!(lib.collections[2].icon, Icon::CollectionBrush);
+    // Legacy: the collections left as they shipped, in the user's order, each brush as changed
+    let legacy = lib.collections.last().unwrap();
+    let folded: Vec<&BrushSettings> =
+        [&before[1], &before[4], &before[5]].into_iter().flat_map(|c| &c.brushes).collect();
+    assert_eq!(legacy.brushes.iter().collect::<Vec<_>>(), folded);
+    assert_eq!(legacy.brushes[0].spacing, 0.27);
+    // every brush once, every brush of ours there
+    let mut ids = std::collections::HashSet::new();
+    for b in lib.collections.iter().flat_map(|c| &c.brushes) {
+        assert!(ids.insert(b.id.clone()), "{} twice", b.id);
+    }
+    for b in BrushLibrary::defaults().collections.iter().flat_map(|c| &c.brushes) {
+        assert!(lib.find(&b.id).is_some(), "{}", b.id);
+    }
+    // the kept collections that shipped stay ones that can't be deleted
+    let mut edited = lib.clone();
+    assert!(!edited.delete_collection(1) && !edited.delete_collection(2));
+
+    // kept whole: the folded collections' files go, everything else stays, and it reads back the same
+    lib.save(&dir).unwrap();
+    for gone in ["tooncraft.brushes.sketching", "tooncraft.brushes.vector", "tooncraft.brushes.texture"] {
+        assert!(!dir.join(file_name(gone, "tsbrushes")).exists(), "{gone}");
+    }
+    for b in lib.collections.iter().flat_map(|c| &c.brushes) {
+        assert!(dir.join(file_name(&b.id, "tsbrush")).exists(), "{}", b.id);
+    }
+    assert!(!std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".new")));
+    assert_eq!(BrushLibrary::load_kept(&dir), (lib, false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_library_kept_before_the_stock_sets_with_nothing_changed_comes_back_as_a_new_one() {
+    let dir = temp("untouched");
+    keep_as_earlier(&dir, &legacy::collections());
+    assert_eq!(BrushLibrary::load_kept(&dir), (BrushLibrary::defaults(), true));
+    // a list with no version is an earlier version's too; a collection named whose file is gone
+    // comes back as it shipped (Inking's brushes first in Legacy, then those no list named)
+    write_json(&dir, "library.json", &serde_json::json!({"collections": ["tooncraft.brushes.inking"]})).unwrap();
+    std::fs::remove_file(dir.join(file_name("tooncraft.brushes.inking", "tsbrushes"))).unwrap();
+    let (lib, earlier) = BrushLibrary::load_kept(&dir);
+    assert!(earlier);
+    assert_eq!(names(&lib), names(&BrushLibrary::defaults()));
+    let legacy = &lib.collections[at(&lib, LEGACY_NAME)].brushes;
+    let groups = legacy::collections();
+    let mut want: Vec<&BrushSettings> = groups[1].brushes.iter().collect();
+    want.extend(groups.iter().enumerate().filter(|(k, _)| *k != 1).flat_map(|(_, c)| &c.brushes));
+    assert_eq!(legacy.iter().collect::<Vec<_>>(), want);
+    // a list naming nothing readable stands for the defaults
+    write_json(&dir, "library.json", &serde_json::json!({"v": 1, "collections": ["gone"]})).unwrap();
+    assert_eq!(BrushLibrary::load_kept(&dir), (BrushLibrary::defaults(), true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_library_cut_short_while_kept_reads_its_last_whole_list() {
+    // the list is written last: brushes and collections written, the list not yet, reads as before
+    let dir = temp("cut");
+    keep_as_earlier(&dir, &legacy::collections());
+    let (lib, _) = BrushLibrary::load_kept(&dir);
+    for c in &lib.collections {
+        for b in &c.brushes {
+            write_json(&dir, &file_name(&b.id, "tsbrush"), &file::write(b)).unwrap();
+        }
+    }
+    assert_eq!(BrushLibrary::load_kept(&dir), (lib, true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn previews_show_a_stroke() {
+    let lib = BrushLibrary::defaults();
+    for c in &lib.collections {
+        for b in &c.brushes {
+            let px = preview(b, 250, 80);
+            assert_eq!(px.len(), 250 * 80 * 4);
+            let painted = px.chunks(4).filter(|p| p[3] > 0).count();
+            assert!(painted > 150, "{}: {painted}", b.id);
+        }
+    }
+}

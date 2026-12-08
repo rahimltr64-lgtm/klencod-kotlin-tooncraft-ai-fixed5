@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# The AppImage's entry point. First it gives this user ToonCraft's menu entry and icon (into
+# $XDG_DATA_HOME, its Exec this AppImage wherever it now is), so the app menus list it. Then it
+# runs the app.
+HERE="$(dirname "$(readlink -f "$0")")"
+if [ -n "${APPIMAGE:-}" ] && [ -n "${HOME:-}" ]; then
+  DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+  {
+    mkdir -p "$DATA/icons/hicolor/256x256/apps" &&
+      cp -f "$HERE/usr/share/icons/hicolor/256x256/apps/tooncraft.png" "$DATA/icons/hicolor/256x256/apps/tooncraft.png"
+    mkdir -p "$DATA/applications" &&
+      sed "s|^Exec=.*|Exec=\"$APPIMAGE\" %f|" "$HERE/tooncraft.desktop" >"$DATA/applications/tooncraft.desktop"
+  } 2>/dev/null
+fi
+exec "$HERE/usr/bin/tooncraft" "$@"

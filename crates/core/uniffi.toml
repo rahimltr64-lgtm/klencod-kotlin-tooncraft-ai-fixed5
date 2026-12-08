@@ -1,0 +1,5 @@
+# UniFFI bindings of the `tooncraft_core` library: Kotlin for the Android app.
+
+[bindings.kotlin]
+package_name = "io.github.artcraftandroid.tooncraft.core"
+cdylib_name = "tooncraft_core"

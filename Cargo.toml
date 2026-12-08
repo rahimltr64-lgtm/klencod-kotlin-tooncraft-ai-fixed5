@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = ["crates/engine", "crates/gpu", "crates/core", "crates/craft-plugin-host", "android/bindgen", "desktop"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+# `deny`, not `forbid`: the one place that will talk to the platform (the Android surface
+# handover) allows it locally.
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# Never crash on input: no unwrap/expect/panics/indexing outside tests (see clippy.toml).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "warn"
+too_many_arguments = "allow"
+
+[workspace.dependencies]
+tooncraft-engine = { path = "crates/engine" }
+tooncraft-gpu = { path = "crates/gpu" }
+tooncraft-core = { path = "crates/core" }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "dx12", "wgsl", "naga-ir"] }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+log = "0.4"
+parking_lot = "0.12"
+serde_json = { version = "1", features = ["float_roundtrip"] }
+miniz_oxide = "0.8"
+i_overlay = { version = "4.5", default-features = false }
+delaunator = "1"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+debug = false

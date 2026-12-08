@@ -1,0 +1,85 @@
+use tooncraft_engine::effects;
+use tooncraft_engine::project::Project;
+
+use super::*;
+use crate::editor::Viewport;
+
+/// An editor on a 40 × 20 canvas whose layer has a white block at (10..20, 5..15) and a Drop Shadow,
+/// the transform tool in hand (effects show).
+fn editor() -> Editor {
+    let mut p = Project::new("fx", 40, 20, 24);
+    p.scenes[0].layers[0].drawings[0].layers[0].pixels.paste(10, 5, 10, 10, &[255; 400]);
+    let mut e = Editor::new(p);
+    e.set_viewport(Viewport { width: 300.0, height: 200.0, density: 1.0, insets: [0.0; 4] });
+    e.pick_tool(crate::editor::Tool::Pointer);
+    assert!(e.add_effect(false, effects::DROP_SHADOW));
+    e
+}
+
+#[test]
+fn the_effect_rows_menu_and_the_headers_offer_what_applies() {
+    use EffectAction as A;
+    let mut e = editor();
+    assert_eq!(
+        e.effect_menu(false, false),
+        [vec![A::Rename, A::Copy, A::Deselect], vec![A::Delete], vec![A::RasterizeEffects]]
+    );
+    assert_eq!(e.effect_menu(false, true), [vec![A::RasterizeEffects]]);
+    // a row takes no Rasterize Effects
+    assert_eq!(e.effect_menu(true, true), Vec::<Vec<A>>::new());
+    // copied: Paste offered, and pasting puts a copy under it with a new id, selected
+    assert!(e.effect_action(false, A::Copy));
+    assert!(e.effect_menu(false, false)[0].contains(&A::Paste));
+    let first = e.effects(false)[0].id;
+    assert!(e.effect_action(false, A::Paste));
+    let list = e.effects(false);
+    assert_eq!(list.len(), 2);
+    assert!(list[1].id != first && e.effect_pick == Some(list[1].id));
+    // a row doesn't take a Drop Shadow? it does: rows take everything but the point modifiers
+    assert!(e.effect_menu(true, true)[0].contains(&A::Paste));
+    // copying effects drops copied rows, and the reverse
+    assert!(e.copy_rows(0));
+    assert!(!e.effect_menu(false, true).iter().flatten().any(|a| *a == A::Paste));
+    // rename, deselect, delete: one undo step each where they change something
+    assert!(e.rename_effect(false, first, "Shadow"));
+    assert_eq!(e.effects(false)[0].name, "Shadow");
+    assert!(!e.rename_effect(false, first, "  "));
+    assert!(e.effect_action(false, A::Deselect) && e.effect_pick.is_none());
+    e.select_effect(Some(first));
+    assert!(e.effect_action(false, A::Delete));
+    assert_eq!(e.effects(false).len(), 1);
+}
+
+#[test]
+fn rasterize_effects_bakes_the_shown_effects_into_a_new_pixel_layer() {
+    let mut e = editor();
+    let before = e.current_drawing().unwrap().layers[0].clone();
+    assert!(e.effect_action(false, EffectAction::RasterizeEffects));
+    let l = &e.current_drawing().unwrap().layers[0];
+    // the same name and place, a new id, no effects; the shadow (down-right of the block) in its
+    // pixels, the block itself still white
+    assert!(l.id != before.id && l.name == before.name && l.effects.is_empty() && l.opacity == 1.0);
+    assert_eq!(l.pixels.pixel(15, 10), [255, 255, 255, 255]);
+    let shadowed = (20..30).any(|x| (15..20).any(|y| l.pixels.pixel(x, y)[3] > 0));
+    assert!(shadowed, "no shadow drawn in");
+    assert_eq!(before.pixels.pixel(25, 18)[3], 0);
+    // one undo step back to the layer with its effect
+    assert!(e.undo());
+    assert_eq!(e.current_drawing().unwrap().layers[0].effects.len(), 1);
+}
+
+#[test]
+fn the_menu_opens_left_of_the_panel_centred_on_the_tapped_row() {
+    // the row's menu (Rename, Copy, Deselect | Delete | Rasterize Effects) from a row whose left is
+    // at 790, its middle 205: 224 tall, 547.5 … 778 across and 93 … 317 down as measured (the
+    // capture's card edge half a point outside)
+    let c = effect_menu_card(790.0, 205.0, 3, 5, 50.0, 744.0);
+    assert_eq!((c.x, c.right(), c.y, c.height), (548.0, 778.0, 93.0, 224.0));
+    // the header's (Rasterize Effects alone) at its title (790 + 9), its middle 166: 139 … 193,
+    // its right edge 787 as the capture's
+    let h = effect_menu_card(790.0 + EFFECT_MENU_HEADER_X, 166.0, 1, 1, 50.0, 744.0);
+    assert_eq!((h.right(), h.y, h.height), (787.0, 139.0, 54.0));
+    // kept on the screen
+    assert_eq!(effect_menu_card(790.0, 60.0, 3, 6, 50.0, 744.0).y, 60.0);
+    assert_eq!(effect_action_icon(EffectAction::Delete), crate::icons::Icon::Trash);
+}

@@ -1,0 +1,811 @@
+//! Brush engines behind the `brush_engine` door, end to end: a module written out here as an engine
+//! would be built, and the universal Krita brushes plugin the app comes with.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use craft_plugin_host::brushes::field;
+use craft_plugin_host::records::Record;
+use serde_json::json;
+use tooncraft_engine::geom::Vec2;
+
+use super::*;
+use crate::Session;
+use crate::editor::Tool;
+use crate::plugins::tests::{manifest, package_of, store, wait_for};
+use crate::plugins::{PluginPlace, api, host};
+
+fn escaped(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("\\{b:02x}")).collect()
+}
+
+/// What an engine's import answers: one brush called `name`, its data `data`.
+fn made_record(name: &str, data: &[u8]) -> Vec<u8> {
+    let mut brush = Record::default();
+    brush.field(field::MADE_NAME, name.as_bytes()).field(field::MADE_DATA, data);
+    let mut made = Record::default();
+    made.field(field::MADE, &brush.bytes());
+    made.bytes()
+}
+
+/// A look of one square tip `side` pixels across, its dabs laid over each other.
+fn square_look(side: u32) -> Vec<u8> {
+    let mut tip = Record::default();
+    tip.field(field::TIP_WIDTH, &side.to_le_bytes())
+        .field(field::TIP_HEIGHT, &side.to_le_bytes())
+        .field(field::TIP_PIXELS, &vec![255; (side * side) as usize]);
+    let mut look = Record::default();
+    look.field(field::TIP, &tip.bytes()).field(field::BUILD, &[0]);
+    look.bytes()
+}
+
+/// Lays a dab 8 across, whole, at each sample it is handed.
+const DABS: &str = r#"
+    (local.set $n (i32.div_u (local.get $len) (i32.const 32)))
+    (block $done (loop $each
+        (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+        (local.set $from (i32.add (i32.const 8192) (i32.mul (local.get $i) (i32.const 32))))
+        (local.set $to (i32.add (i32.const 65536) (i32.mul (local.get $i) (i32.const 96))))
+        (memory.fill (local.get $to) (i32.const 0) (i32.const 96))
+        (f32.store (local.get $to) (f32.load (local.get $from)))
+        (f32.store offset=4 (local.get $to) (f32.load offset=4 (local.get $from)))
+        (f32.store offset=8 (local.get $to) (f32.const 8))
+        (f32.store offset=16 (local.get $to) (f32.const 1))
+        (f32.store offset=20 (local.get $to) (f32.const 1))
+        (f32.store offset=24 (local.get $to) (f32.const 1))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $each)))
+    (global.set $out (i32.const 65536))
+    (local.get $n)"#;
+
+/// Never ends.
+const LOOPS: &str = "(loop $l (br $l)) (i32.const 0)";
+
+/// A version 2 brush engine under the neutral names: it opens the door as it starts; its import
+/// makes one brush, Pen, of the data `pen data`; its load answers a look of one square tip; a
+/// stroke's samples do `add` (`$len` bytes of them at 8192, the dabs at 65536).
+fn engine_module(add: &str) -> Vec<u8> {
+    engine_module_as("craft", add)
+}
+
+/// The same under `family`'s names (`craft`, `procraft`, `tooncraft`).
+fn engine_module_as(family: &str, add: &str) -> Vec<u8> {
+    let made = made_record("Pen", b"pen data");
+    let look = square_look(4);
+    let (method, args) = ("doors.open", r#"{"door":"brush_engine"}"#);
+    wat::parse_str(format!(
+        r#"(module
+            (import "{family}@1" "call" (func $call (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 16)
+            (global $out (mut i32) (i32.const 0))
+            (data (i32.const 1024) "{made}")
+            (data (i32.const 2048) "{look}")
+            (data (i32.const 4000) "{method}")
+            (data (i32.const 4100) "{args}")
+            (func (export "{family}_alloc") (param i32) (result i32) (i32.const 300000))
+            (func (export "{family}_start") (result i32)
+                (drop (call $call (i32.const 4000) (i32.const {method_len}) (i32.const 4100) (i32.const {args_len})))
+                (i32.const 0))
+            (func (export "{family}_message") (param i32 i32) (result i32) (i32.const 0))
+            (func (export "{family}_brush_in") (param i32) (result i32) (i32.const 8192))
+            (func (export "{family}_brush_out") (result i32) (global.get $out))
+            (func (export "{family}_brush_import") (param i32 i32) (result i32)
+                (global.set $out (i32.const 1024)) (i32.const {made_len}))
+            (func (export "{family}_brush_load") (param i32 i32) (result i32)
+                (global.set $out (i32.const 2048)) (i32.const {look_len}))
+            (func (export "{family}_brush_begin") (param i32) (result i32) (i32.const 7))
+            (func (export "{family}_brush_add") (param $stroke i32) (param $len i32) (result i32)
+                (local $n i32) (local $i i32) (local $from i32) (local $to i32)
+                {add})
+            (func (export "{family}_brush_end") (param i32) (result i32) (i32.const 0)))"#,
+        made = escaped(&made),
+        look = escaped(&look),
+        method_len = method.len(),
+        args = args.replace('"', "\\\""),
+        args_len = args.len(),
+        made_len = made.len(),
+        look_len = look.len(),
+    ))
+    .unwrap()
+}
+
+/// Plugins in a folder of their own (Restricted mode off), the engine `add` imported as `jane.pens`
+/// with its card (a studio action, an engine for `.pens` files) and on, a session working with them,
+/// and its door open.
+fn pens_on(name: &str, add: &str) -> (Arc<Plugins>, Arc<Session>, std::path::PathBuf) {
+    let dir = store(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("restricted"), "off").unwrap();
+    let plugins = Plugins::kept_in(Some(dir.clone()), &[]);
+    let mut m = manifest("jane.pens", "1.0.0");
+    m["actions"] = json!([{ "key": "studio", "label": "Pen studio" }]);
+    m["brush_engines"] = json!([{ "key": "pens", "label": "Pens", "accepts": ["pens"], "studio": "studio" }]);
+    assert_eq!(plugins.install(package_of(&m, &engine_module(add), &[])), None);
+    let session = Session::with_canvas(200, 120, 24);
+    session.use_plugins(Arc::clone(&plugins));
+    assert_eq!(plugins.set_on("jane.pens".into(), true), None);
+    assert!(wait_for(Duration::from_secs(20), || !plugins.engines.engines().is_empty()), "its door opened");
+    (plugins, session, dir)
+}
+
+/// The brush named `name` the library holds that an engine made picked for the brush tool: its
+/// binding.
+fn pick_engine_brush(session: &Session, name: &str) -> Binding {
+    let mut st = session.shared.state.lock();
+    let e = &mut st.editor;
+    let (c, i, binding) = e
+        .library()
+        .collections
+        .iter()
+        .enumerate()
+        .find_map(|(c, col)| {
+            col.brushes
+                .iter()
+                .enumerate()
+                .find_map(|(i, b)| (b.name == name).then(|| Binding::of(b).map(|bd| (c, i, bd))).flatten())
+        })
+        .expect("a brush an engine made");
+    e.pick_tool(Tool::Brush);
+    e.show_collection(c);
+    e.pick_brush(i);
+    binding
+}
+
+/// A stroke across the canvas at `y` (canvas pixels, from 20 to 180 a pixel at a time, the pen
+/// pressed fully) on a new layer: its pixels (premultiplied RGBA, 200 × 120).
+fn draw(session: &Session, y: f32) -> Vec<u8> {
+    let mut st = session.shared.state.lock();
+    let e = &mut st.editor;
+    e.pick_tool(Tool::Brush);
+    e.set_brush_strength(1.0);
+    assert!(e.add_drawing_layer() || e.current_drawing().is_none());
+    let to = e.view().to_screen();
+    let points: Vec<Vec2> = (20..=180).map(|x| to.apply(Vec2::new(x as f32, y))).collect();
+    let (first, rest) = points.split_first().unwrap();
+    assert!(e.stroke_begin(*first, 1.0));
+    for p in rest {
+        e.stroke_to(*p, 1.0);
+    }
+    e.stroke_end();
+    let layer = e.current_drawing().and_then(|d| d.layers.get(e.selected_drawing_layer())).unwrap();
+    layer.pixels.read_rect(layer.pixels.bounds())
+}
+
+fn alpha(rgba: &[u8], x: usize, y: usize) -> u8 {
+    rgba[(y * 200 + x) * 4 + 3]
+}
+
+#[test]
+fn a_brush_engine_behind_its_door_makes_brushes_and_lays_their_stamps() {
+    let (plugins, session, dir) = pens_on("engine-door", DABS);
+    let card = plugins.plugins().into_iter().find(|p| p.id == "jane.pens").unwrap();
+    assert!(card.adds.iter().any(|a| a == "a brush engine for .pens files"), "{:?}", card.adds);
+    assert!(card.actions.iter().any(|a| a.key == "jane.pens.studio" && a.place == PluginPlace::Card));
+    // a file the app can't read itself comes in through the engine: a brush of its own
+    assert!(session.import_brushes(b"PENS".to_vec(), "set.pens".into()).is_ok());
+    let binding = pick_engine_brush(&session, "Pen");
+    assert_eq!(binding.key, "jane.pens.pens");
+    assert_eq!(plugins.engines.data_of(&binding.data).as_deref(), Some(&b"pen data"[..]));
+    // its look made as it came in
+    assert!(plugins.engines.look_settled(&binding));
+    assert_eq!(session.brush_studio_action().as_deref(), Some("jane.pens.studio"));
+    // the brush editor opens its studio in its place
+    assert!(session.open_brush_editor());
+    assert!(session.brush_editor().is_none());
+    // its preview in the library drawn by the engine
+    let (c, i) = {
+        let st = session.shared.state.lock();
+        st.editor.library().find(&st.editor.brush().id).unwrap()
+    };
+    let preview = |s: &Session| s.brush_preview(c as u32, i as u32, 250, 80).unwrap().pixels;
+    let preview_on = preview(&session);
+    assert!(preview_on.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    // drawn by the engine: its square stamps, 8 across, at each sample along the stroke
+    let on = draw(&session, 60.0);
+    for x in [24, 60, 100, 140, 170] {
+        assert!(alpha(&on, x, 60) > 250, "a stamp at {x}");
+        assert!(alpha(&on, x, 63) > 250 && alpha(&on, x, 57) > 250, "4 each side of {x}");
+        assert_eq!(alpha(&on, x, 66), 0, "nothing 6 below {x}");
+    }
+    // one undo step, as any stroke
+    assert!(session.undo());
+    // with its plugin off it draws as the app read it: a round brush of its own size
+    let host = plugins.host("jane.pens").unwrap();
+    assert_eq!(plugins.set_on("jane.pens".into(), false), None);
+    assert!(wait_for(Duration::from_secs(10), || host.has_ended()));
+    assert!(plugins.engines.engines().is_empty());
+    assert_eq!(session.brush_studio_action(), None);
+    let off = draw(&session, 60.0);
+    assert!(off.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    assert_ne!(off, on);
+    assert_ne!(preview(&session), preview_on, "its preview as the app read it");
+    plugins.stop_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_brush_engine_that_runs_over_is_switched_off_and_its_stroke_ends_where_it_got_to() {
+    let (plugins, session, dir) = pens_on("engine-runs-over", LOOPS);
+    assert!(session.import_brushes(b"PENS".to_vec(), "set.pens".into()).is_ok());
+    pick_engine_brush(&session, "Pen");
+    let started = std::time::Instant::now();
+    let _ = draw(&session, 60.0);
+    // cut at its quarter second, once: off
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(wait_for(Duration::from_secs(10), || plugins.host("jane.pens").is_none()));
+    let card = plugins.plugins().into_iter().find(|p| p.id == "jane.pens").unwrap();
+    assert!(!card.on);
+    assert_eq!(card.problem.as_deref(), Some(host::Stop::TooSlow.text()));
+    plugins.stop_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_brush_engine_answers_under_whichever_names_its_module_uses() {
+    let dir = store("engine-names");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("restricted"), "off").unwrap();
+    let plugins = Plugins::kept_in(Some(dir.clone()), &[]);
+    let session = Session::with_canvas(200, 120, 24);
+    session.use_plugins(Arc::clone(&plugins));
+    for family in craft_plugin_host::format::FAMILIES {
+        let id = format!("jane.{family}-pens");
+        let mut m = manifest(&id, "1.0.0");
+        // another app's names run here as the file names this app
+        m["apps"] = json!({ "tooncraft": "0.0.1" });
+        let ending = format!("{}pens", &family[..1]);
+        m["brush_engines"] = json!([{ "key": "pens", "label": "Pens", "accepts": [ending] }]);
+        assert_eq!(plugins.install(package_of(&m, &engine_module_as(family, DABS), &[])), None, "{family}");
+        assert_eq!(plugins.set_on(id.clone(), true), None, "{family}");
+        assert!(
+            wait_for(Duration::from_secs(20), || plugins.engines.engines().iter().any(|(i, _)| *i == id)),
+            "{family}: its door opened"
+        );
+        assert!(session.import_brushes(b"PENS".to_vec(), format!("set.{ending}")).is_ok(), "{family}");
+        let made = session
+            .shared
+            .state
+            .lock()
+            .editor
+            .library()
+            .collections
+            .iter()
+            .flat_map(|c| &c.brushes)
+            .any(|b| Binding::of(b).is_some_and(|bd| bd.key == format!("{id}.pens")));
+        assert!(made, "{family}: its engine made a brush");
+    }
+    plugins.stop_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn settings_a_plugin_gives_after_its_doors_opened_reach_the_copy_behind_them() {
+    let (plugins, _session, dir) = pens_on("late-settings", DABS);
+    let controls =
+        |p: &Plugins| locked(&p.engines.opened).iter().find(|o| o.id == "jane.pens").unwrap().controls.clone();
+    // its door opened as it started, before it gave any settings
+    assert!(controls(&plugins).is_empty());
+    let mut state = host::HostState::bare(plugins.host("jane.pens").unwrap());
+    let rows = json!({ "rows": [
+        { "type": "slider", "key": "size", "label": "Size", "least": 1, "most": 50, "value": 8 },
+        { "type": "switch", "key": "wet", "label": "Wet", "value": true }
+    ] });
+    assert!(api::call(&mut state, "ui.settings", rows).is_ok());
+    // told the copy, and kept for the copies made from now
+    assert_eq!(controls(&plugins), [8.0, 1.0]);
+    assert!(plugins.set_slider("jane.pens.size".into(), 20.0).is_some());
+    assert_eq!(controls(&plugins), [20.0, 1.0]);
+    plugins.stop_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doors_this_app_has_open_and_others_are_told_why_not() {
+    let (plugins, _session, dir) = pens_on("engine-doors", DABS);
+    let mut state = host::HostState::bare(plugins.host("jane.pens").unwrap());
+    assert_eq!(api::call(&mut state, "doors.list", serde_json::Value::Null).unwrap(), json!(["brush_engine"]));
+    let refused = |door: &str| {
+        api::call(&mut host::HostState::bare(plugins.host("jane.pens").unwrap()), "doors.open", json!({ "door": door }))
+            .unwrap_err()
+            .code
+    };
+    assert_eq!(refused("view_look"), "unsupported");
+    assert_eq!(refused("nothing"), "not_found");
+    // closed: its engines go
+    assert!(api::call(&mut state, "doors.close", json!({ "door": "brush_engine" })).is_ok());
+    assert!(plugins.engines.engines().is_empty());
+    assert_eq!(api::call(&mut state, "doors.list", serde_json::Value::Null).unwrap(), json!([]));
+    plugins.stop_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_engines_data_is_kept_beside_the_library_and_let_go_of_with_its_brush() {
+    let (plugins, session, dir) = pens_on("engine-data", DABS);
+    let library = dir.join("library");
+    session.set_brush_folder(library.to_string_lossy().into_owned());
+    assert!(session.import_brushes(b"PENS".to_vec(), "set.pens".into()).is_ok());
+    let binding = pick_engine_brush(&session, "Pen");
+    let kept = library.join("engine-data").join(&binding.data);
+    assert_eq!(std::fs::read(&kept).unwrap(), b"pen data");
+    // the brush's own file names it, small
+    let files: Vec<String> = std::fs::read_dir(&library)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.ends_with(".tsbrush"))
+        .collect();
+    let own = files
+        .iter()
+        .map(|n| std::fs::read_to_string(library.join(n)).unwrap())
+        .find(|text| text.contains(&binding.data))
+        .expect("the brush's file names its engine and data");
+    assert!(own.contains("jane.pens.pens"));
+    // read again by a new run: the same data
+    let fresh = EngineDoors::new(None, std::sync::Weak::new());
+    fresh.set_library(Some(library.clone()));
+    assert_eq!(fresh.data_of(&binding.data).as_deref(), Some(&b"pen data"[..]));
+    // its brush deleted, its data goes too
+    {
+        let mut st = session.shared.state.lock();
+        let (c, i) = st.editor.library().find(&st.editor.brush().id.clone()).unwrap();
+        assert!(st.editor.delete_library_brush(c, i));
+        crate::brush_api::keep_library(&mut st);
+    }
+    assert!(!kept.exists());
+    plugins.stop_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_look_is_fitted_onto_the_apps_painting() {
+    let mut tip = Record::default();
+    tip.field(field::TIP_WIDTH, &2_u32.to_le_bytes())
+        .field(field::TIP_HEIGHT, &1_u32.to_le_bytes())
+        .field(field::TIP_PIXELS, &[255, 0, 0, 255, 0, 0, 255, 128]);
+    let mut texture = Record::default();
+    texture
+        .field(field::TIP_WIDTH, &2_u32.to_le_bytes())
+        .field(field::TIP_HEIGHT, &2_u32.to_le_bytes())
+        .field(field::TIP_PIXELS, &[0, 255, 255, 0])
+        .floats(field::TEXTURE_SCALE, &[3.0])
+        .field(field::TEXTURE_MODE, &38_u32.to_le_bytes());
+    let mut second_tip = Record::default();
+    second_tip
+        .field(field::TIP_WIDTH, &1_u32.to_le_bytes())
+        .field(field::TIP_HEIGHT, &1_u32.to_le_bytes())
+        .field(field::TIP_PIXELS, &[255]);
+    let mut second = Record::default();
+    second.field(field::TIP, &second_tip.clone().bytes()).field(field::SECOND_COMBINE, &1_u32.to_le_bytes());
+    let mut look = Record::default();
+    look.field(field::TIP_KIND, &[1])
+        .field(field::TIP, &tip.bytes())
+        .field(field::BUILD, &[1])
+        .field(field::BLEND, &1_u32.to_le_bytes())
+        .field(field::TEXTURE, &texture.bytes())
+        .field(field::SECOND, &second.bytes());
+    let look = door::read_look(&look.bytes()).unwrap();
+    let sha = "ab".repeat(32);
+    let fitted = fit(look, &sha).unwrap();
+    let brush = drawn_brush(&BrushSettings::new_brush(), &fitted);
+    assert_eq!(brush.shape, format!("tooncraft.engine.{}.tip0", &sha[..16]));
+    assert_eq!(brush.blend_mode, BlendMode::Multiply);
+    assert_eq!(brush.grain_blend_mode, BlendMode::Add);
+    assert_eq!(brush.grain_scale, 3.0);
+    assert_eq!(brush.dual_blend_mode, BlendMode::Multiply);
+    assert!(brush.dual.is_some() && fitted.second_tips.len() == 1);
+    // a picture tip's colour, weighed by how opaque each pixel is: red, then blue at half
+    let colour = fitted.tip_colours[0].unwrap();
+    assert!((colour.r - 2.0 / 3.0).abs() < 0.01 && (colour.b - 1.0 / 3.0).abs() < 0.01, "{colour:?}");
+    // a dab: towards its opacity by its flow, its own colour, the texture at its strength, flipped
+    let mut words = [0_u32; 24];
+    for (i, v) in [(0, 10.0_f32), (1, 20.0), (2, 6.0), (3, 0.5), (4, 0.5), (5, 0.8), (6, 0.25), (12, 0.6)] {
+        words[i] = v.to_bits();
+    }
+    words[7] = 3;
+    words[8] = flag::OWN_COLOUR | flag::FLIP_DOWN;
+    words[9] = 1.0_f32.to_bits();
+    let dab = dab_of(&door::Dab { words }, &fitted, false).unwrap();
+    assert_eq!((dab.x, dab.y, dab.radius, dab.aspect, dab.angle), (10.0, 20.0, 3.0, 0.5, 0.5));
+    assert_eq!((dab.flow, dab.opacity, dab.tip, dab.flip), (0.25, 0.8, 3, [false, true]));
+    assert_eq!(dab.colour, Some(Rgba::new(1.0, 0.0, 0.0, 1.0)));
+    assert_eq!((dab.grain_depth, dab.grain_movement), (0.6, 1.0));
+    // one that only asks what is under it lays nothing
+    words[8] = flag::TELLS_UNDER;
+    assert!(dab_of(&door::Dab { words }, &fitted, false).is_none());
+    // the newer look fields: a build, a texture fixed to the canvas and turned, an opacity range
+    let mut fixed = Record::default();
+    fixed
+        .field(field::TIP_WIDTH, &2_u32.to_le_bytes())
+        .field(field::TIP_HEIGHT, &1_u32.to_le_bytes())
+        .field(field::TIP_PIXELS, &[10, 200])
+        .floats(field::TEXTURE_FIXED, &[0.4])
+        .floats(field::TEXTURE_TURN, &[std::f32::consts::FRAC_PI_2])
+        .field(field::TEXTURE_MODE, &door::blend::MULTIPLY.to_le_bytes());
+    let mut newer = Record::default();
+    newer
+        .field(field::TIP, &second_tip.bytes())
+        .field(field::BUILD, &[3])
+        .field(field::TEXTURE, &fixed.bytes())
+        .floats(field::OPACITY_RANGE, &[0.2, 0.9]);
+    let fitted = fit(door::read_look(&newer.bytes()).unwrap(), &"cd".repeat(32)).unwrap();
+    let brush = drawn_brush(&BrushSettings::new_brush(), &fitted);
+    assert_eq!((brush.min_opacity, brush.max_opacity), (0.2, 0.9));
+    assert_eq!((brush.grain_mode, brush.grain_depth), (GrainMode::PerStroke, 0.4));
+    assert_eq!(build_of(fitted.look.build), BuildUp::Gradual);
+    // turned a quarter: two across became two down, the first at the top
+    let (_, grain_scale, _) = fitted.grain.unwrap();
+    assert_eq!(grain_scale, 1.0);
+    assert_eq!(quarter_turned(2, 1, &[10, 200], std::f32::consts::FRAC_PI_2), (1, 2, vec![10, 200]));
+    assert_eq!(quarter_turned(2, 1, &[10, 200], std::f32::consts::PI), (2, 1, vec![200, 10]));
+    assert_eq!(quarter_turned(2, 1, &[10, 200], 0.3), (2, 1, vec![10, 200]), "not a quarter: as it is");
+    // a fixed texture bites the whole stroke: no dab carries its strength
+    words[8] = 0;
+    assert_eq!(dab_of(&door::Dab { words }, &fitted, false).unwrap().grain_depth, 0.0);
+    // the texture's soft rules are its rules
+    assert_eq!(texture_blend_of(door::texture::OVERLAY + door::texture::SOFT), BlendMode::Overlay);
+    // the blends a look names, as the app's
+    assert_eq!(blend_of(0), Some(BlendMode::Normal));
+    assert_eq!(blend_of(25), Some(BlendMode::Luminosity));
+    assert_eq!(blend_of(30), None);
+    assert_eq!(texture_blend_of(42), BlendMode::Height);
+}
+
+// ---- the universal Krita brushes plugin the app comes with
+
+const KRITA: &str = "io.github.artcraftandroid.krita-brushes";
+
+/// A Krita preset called `name` whose tip is `brush` (a `Brush` element), with `more` params: a PNG
+/// with only its settings in it, as Krita keeps one.
+fn preset(name: &str, brush: &str, more: &str) -> Vec<u8> {
+    let xml = format!(
+        r#"<Preset name="{name}" paintopid="paintbrush"><param name="brush_definition" type="string"><![CDATA[{brush}]]></param><param name="PaintOpAction" type="string"><![CDATA[1]]></param><param name="CompositeOp" type="string"><![CDATA[normal]]></param><param name="PressureSize" type="string"><![CDATA[false]]></param><param name="OpacityUseCurve" type="string"><![CDATA[false]]></param><param name="FlowUseCurve" type="string"><![CDATA[false]]></param>{more}</Preset>"#
+    );
+    let chunk = |kind: &[u8], data: &[u8]| {
+        let mut c = (data.len() as u32).to_be_bytes().to_vec();
+        c.extend_from_slice(kind);
+        c.extend_from_slice(data);
+        c.extend_from_slice(&[0; 4]);
+        c
+    };
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    for v in [1_u32, 1] {
+        header.extend_from_slice(&v.to_be_bytes());
+    }
+    header.extend_from_slice(&[8, 0, 0, 0, 0]);
+    png.extend(chunk(b"IHDR", &header));
+    let mut text = b"preset\0".to_vec();
+    text.extend_from_slice(xml.as_bytes());
+    png.extend(chunk(b"tEXt", &text));
+    png.extend(chunk(b"IEND", &[]));
+    png
+}
+
+/// A hard square tip 20 across, spaced two of its sizes apart.
+const SQUARE: &str = r#"<Brush type="auto_brush" spacing="2" useAutoSpacing="0" angle="0" density="1" randomness="0"><MaskGenerator type="rect" id="default" diameter="20" ratio="1" hfade="1" vfade="1" spikes="2" antialiasEdges="0"/></Brush>"#;
+/// A soft round tip 10 across, spaced at a tenth of its size.
+const ROUND: &str = r#"<Brush type="auto_brush" spacing="0.1" useAutoSpacing="0" angle="0" density="1" randomness="0"><MaskGenerator type="circle" id="default" diameter="10" ratio="1" hfade="0.5" vfade="0.5" spikes="2" antialiasEdges="1"/></Brush>"#;
+
+/// The Krita brushes plugin the app comes with, added to a folder of its own (off, as it comes) and
+/// turned on, a session working with it, and its door open.
+fn krita_on(name: &str) -> (Arc<Plugins>, Arc<Session>, std::path::PathBuf) {
+    let dir = store(name);
+    let krita: Vec<(&str, &[u8])> =
+        crate::plugins::bundled::BUNDLED.iter().filter(|(n, _)| *n == "krita-brushes").copied().collect();
+    let plugins = Plugins::kept_in(Some(dir.clone()), &krita);
+    // the app's own: it runs under Restricted mode
+    assert!(plugins.restricted());
+    let session = Session::with_canvas(200, 120, 24);
+    session.use_plugins(Arc::clone(&plugins));
+    assert_eq!(plugins.set_on(KRITA.into(), true), None);
+    assert!(wait_for(Duration::from_secs(60), || !plugins.engines.engines().is_empty()), "its door opened");
+    (plugins, session, dir)
+}
+
+/// What the Krita plugin's engine answers, called on a copy of its code as the app calls it: the
+/// brush it makes of the preset `file` (named `name`), then the dabs of a stroke from 20 to 180
+/// across at 60 a pixel a millisecond, every word of them.
+fn krita_dabs(name: &str, file: &[u8]) -> Vec<u32> {
+    let package = super::super::package::read_package(
+        crate::plugins::bundled::BUNDLED.iter().find(|(n, _)| *n == "krita-brushes").unwrap().1,
+    )
+    .unwrap();
+    let code = &package.files.iter().find(|(p, _)| p == "plugin.wasm").unwrap().1;
+    let mut copy = DoorCopy::start(code, Owner::new(KRITA), MAKING_LIMITS, &[]).unwrap();
+    let calls = BrushCalls::of(&mut copy).unwrap();
+    let made = calls
+        .import(&mut copy, 0, &door::file_record(name, file), (door::IMPORT_FUEL, door::MOST_IMPORT_TIME))
+        .unwrap();
+    let made = door::read_made(&made);
+    assert_eq!(made.len(), 1);
+    let look = calls.load(&mut copy, 0, &door::load_record(1, &made[0].data, false)).unwrap().unwrap();
+    assert!(door::read_look(&look).is_some());
+    let begin = door::Begin {
+        brush: 1,
+        colour: [0.0; 3],
+        secondary: [1.0; 3],
+        diameter: 20.0,
+        start_diameter: 20.0,
+        opacity: 1.0,
+        tool: 0,
+        pointer: 1,
+        seed: 1,
+        canvas: [200.0, 120.0],
+        ..door::Begin::default()
+    };
+    let stroke = calls.begin(&mut copy, &begin.record()).unwrap().unwrap();
+    let samples: Vec<door::Sample> = (20..=180)
+        .map(|x| door::Sample {
+            x: x as f32,
+            y: 60.0,
+            pressure: 1.0,
+            time_ms: f64::from(x - 20),
+            ..door::Sample::default()
+        })
+        .collect();
+    let mut words = Vec::new();
+    for some in samples.chunks(door::SAMPLES_A_CALL) {
+        for d in calls.add(&mut copy, stroke, &door::samples_record(some)).unwrap() {
+            words.extend_from_slice(&d.words);
+        }
+    }
+    for d in calls.end(&mut copy, stroke).unwrap() {
+        words.extend_from_slice(&d.words);
+    }
+    words
+}
+
+/// The SHA-256 of the dabs [`krita_dabs`] answers for the square preset and the round one: the same
+/// on either engine, on every device.
+const KRITA_DABS: &str = "1b5e29b292796fdc129ab0e04ba885b561128674fa2e9ec7c8095855d1f919c3";
+const KRITA_ROUND_DABS: &str = "0820e820663256be7824ff964e23d5eca99bfe7e2ac87f67142d1685cb8fea9d";
+
+#[test]
+fn krita_presets_and_bundles_come_in_and_draw_their_squares_where_krita_lays_them() {
+    // the engine's dabs, as on any engine and device
+    for (name, file, golden) in [
+        ("Squares.kpp", preset("Squares", SQUARE, ""), KRITA_DABS),
+        ("Rounds.kpp", preset("Rounds", ROUND, ""), KRITA_ROUND_DABS),
+    ] {
+        let words = krita_dabs(name, &file);
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let digest = super::super::package::sha256(&bytes);
+        println!(
+            "the Krita engine laid {} dabs of {name} on the {:?}: {digest}",
+            words.len() / 24,
+            craft_plugin_host::runtime::preferred()
+        );
+        assert_eq!(digest, golden, "the Krita engine's dabs of {name}");
+    }
+    let (plugins, session, dir) = krita_on("krita");
+    let library = dir.join("library");
+    session.set_brush_folder(library.to_string_lossy().into_owned());
+    let card = plugins.plugins().into_iter().find(|p| p.id == KRITA).unwrap();
+    assert!(card.adds.iter().any(|a| a == "a brush engine for .kpp, .bundle, .myb files"), "{:?}", card.adds);
+    // a preset: the app reads it too, and the engine's brush joins it
+    assert!(session.import_brushes(preset("Squares", SQUARE, ""), "Squares.kpp".into()).is_ok());
+    let binding = pick_engine_brush(&session, "Squares");
+    assert!(plugins.engines.look_settled(&binding));
+    session.shared.state.lock().editor.set_colour(Rgba::BLACK);
+    let on = draw(&session, 60.0);
+    // squares 20 across where Krita lays them, 40 apart from the first sample on: exactly these
+    // pixels painted along the stroke's middle and across the first square, nothing between
+    let painted = |row: Option<usize>, column: Option<usize>, pixels: &[u8]| -> Vec<usize> {
+        match (row, column) {
+            (Some(y), _) => (0..200).filter(|&x| alpha(pixels, x, y) > 0).collect(),
+            (_, Some(x)) => (0..120).filter(|&y| alpha(pixels, x, y) > 0).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let squares: Vec<usize> = [20, 60, 100, 140, 180].iter().flat_map(|&c| c - 10..c + 10).collect();
+    assert_eq!(painted(Some(60), None, &on), squares, "the squares along the stroke");
+    assert_eq!(painted(None, Some(20), &on), (50..70).collect::<Vec<_>>(), "the first square, 20 tall");
+    assert!(alpha(&on, 20, 60) > 240 && alpha(&on, 60, 60) > 240, "each whole in its middle");
+    // a bundle of two presets: each the app reads, the engine's joined
+    let mut zip = tooncraft_engine::projfile::ZipWriter::new(0);
+    zip.file("mimetype", b"application/x-krita-resourcebundle");
+    zip.file("paintoppresets/Squares 2.kpp", &preset("Squares 2", SQUARE, ""));
+    zip.file("paintoppresets/Rounds.kpp", &preset("Rounds", ROUND, ""));
+    assert!(session.import_brushes(zip.finish(), "Set.bundle".into()).is_ok());
+    let rounds = pick_engine_brush(&session, "Rounds");
+    assert_ne!(rounds.data, binding.data);
+    let round = draw(&session, 30.0);
+    // a soft round 10 across, its stamps close together: a line along its middle, nothing far off
+    assert!(alpha(&round, 100, 30) > 100, "{}", alpha(&round, 100, 30));
+    assert_eq!(alpha(&round, 100, 40), 0);
+    pick_engine_brush(&session, "Squares 2");
+    // the studio, the plugin's own: the tip made 40 across on its first page
+    pick_engine_brush(&session, "Squares");
+    let studio = session.brush_studio_action().expect("its plugin's studio");
+    assert!(plugins.run_action(studio));
+    assert!(wait_for(Duration::from_secs(20), || plugins.panel().is_some()), "the studio's panel");
+    let panel = plugins.panel().unwrap();
+    assert_eq!(panel.title, "Squares");
+    let row = panel
+        .rows()
+        .iter()
+        .position(|r| matches!(r, crate::plugins::PanelRow::Slider { label, .. } if label == "Diameter"))
+        .expect("its Diameter");
+    assert!(plugins.panel_touched(row as u32, 40.0));
+    let changed = || Binding::of(session.shared.state.lock().editor.brush()).is_some_and(|b| b.data != binding.data);
+    assert!(wait_for(Duration::from_secs(20), changed), "the brush changed");
+    let now = Binding::of(session.shared.state.lock().editor.brush()).unwrap();
+    assert!(plugins.engines.look_settled(&now));
+    // kept beside the library, the brush's file naming it
+    assert!(library.join("engine-data").join(&now.data).is_file());
+    let bigger = draw(&session, 60.0);
+    let wider: Vec<usize> =
+        [20_usize, 100, 180].iter().flat_map(|&c| c.saturating_sub(20)..(c + 20).min(200)).collect();
+    assert_eq!(painted(Some(60), None, &bigger), wider, "squares 40 across, 80 apart");
+    // off: as the app read it
+    let host = plugins.host(KRITA).unwrap();
+    assert_eq!(plugins.set_on(KRITA.into(), false), None);
+    assert!(wait_for(Duration::from_secs(10), || host.has_ended()));
+    assert_eq!(session.brush_studio_action(), None);
+    let off = draw(&session, 60.0);
+    assert!(off.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    assert_ne!(off, bigger);
+    plugins.stop_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- the universal brush engine plugin the app comes with: .brush and .brushset files
+
+const BRUSH_ENGINE: &str = "io.github.artcraftandroid.brush-engine";
+
+/// Three brush sets of our own (ProCraft's legacy brushes) to bring in through it.
+const SETS: [(&str, &[u8]); 3] = [
+    ("Abstract.brushset", include_bytes!("brushsets/Abstract.brushset")),
+    ("Calligraphy.brushset", include_bytes!("brushsets/Calligraphy.brushset")),
+    ("Pixel.brushset", include_bytes!("brushsets/Pixel.brushset")),
+];
+
+/// The diameters ProCraft's own test of the plugin hands it for the brushes of [`SETS`], in their
+/// order (its brush model at the size slider's 0.45).
+const PROCRAFT_DIAMETERS: [f32; 24] = [
+    14.754749, 28.834597, 13.346765, 13.346765, 42.914444, 23.202656, 9.45792, 7.714825, 11.184027, 12.910132,
+    6.005708, 16.362345, 6.462199, 16.362345, 11.184027, 9.45792, 4.998575, 5.180453, 28.834597, 17.57072, 28.834597,
+    2.3644834, 6.350929, 1.2380954,
+];
+
+/// The SHA-256 of the dabs [`brush_engine_dabs`] answers: as ProCraft's side reaches it from the same
+/// module and the same records (`scratchpad/tc4/be-golden`, against ProCraft's engine and the shared
+/// host), on either engine.
+const BRUSH_ENGINE_DABS: &str = "fee098d767bfc655d87e207172cc846a51be65535ad2c5a435fa1d24dc587068";
+
+/// What the brush engine plugin answers for every brush of [`SETS`], called on a copy of its code as
+/// the app calls it and handed what ProCraft's own test hands it (its wavy stroke, colours, seed and
+/// diameters): the brushes' names in order, how many dabs, and the SHA-256 of their words.
+fn brush_engine_dabs() -> (Vec<String>, usize, String) {
+    // the app's picture decoder for the plugin's shapes and grains, as a list of plugins gives it
+    crate::plugins::host::give_decoder();
+    let bytes = crate::plugins::bundled::BUNDLED.iter().find(|(n, _)| *n == "brush-engine").unwrap().1;
+    let package = super::super::package::read_package(bytes).unwrap();
+    let code = &package.files.iter().find(|(p, _)| p == "plugin.wasm").unwrap().1;
+    let limits = Limits { memory: 1 << 30, table: 10_000, start_fuel: 1_000_000_000, control_fuel: 100_000 };
+    let mut copy = DoorCopy::start(code, Owner::new("brush-engine"), limits, &[]).unwrap();
+    let calls = BrushCalls::of(&mut copy).unwrap();
+    let (mut names, mut words) = (Vec::new(), Vec::new());
+    let mut count = 0;
+    for (name, file) in SETS {
+        let made = door::read_made(
+            &calls
+                .import(&mut copy, 0, &door::file_record(name, file), (door::IMPORT_FUEL, door::MOST_IMPORT_TIME))
+                .unwrap(),
+        );
+        for m in made {
+            let id = ((names.len() + 1) as u64) << 8;
+            let look = calls.load(&mut copy, 0, &door::load_record(id, &m.data, false)).unwrap().unwrap();
+            assert!(door::read_look(&look).is_some(), "{name} {}: a look", m.name);
+            let diameter = PROCRAFT_DIAMETERS.get(names.len()).copied().unwrap_or(20.0);
+            names.push(m.name);
+            let begin = door::Begin {
+                brush: id,
+                colour: [0.2, 0.4, 0.8],
+                secondary: [0.9, 0.8, 0.1],
+                diameter,
+                start_diameter: diameter,
+                opacity: 1.0,
+                tool: 0,
+                pointer: 1,
+                seed: 0x1234_5679,
+                turn: 0.0,
+                canvas: [2048.0, 2048.0],
+                under: None,
+            };
+            let stroke = calls.begin(&mut copy, &begin.record()).unwrap().unwrap();
+            let n = 90;
+            let samples: Vec<door::Sample> = (0..n)
+                .map(|i| {
+                    let t = i as f32 / (n - 1) as f32;
+                    door::Sample {
+                        x: 40.0 + 420.0 * t,
+                        y: 200.0 + 60.0 * (t * 9.0).sin(),
+                        pressure: 0.15 + 0.85 * (t * std::f32::consts::PI).sin(),
+                        tilt: 0.3 + 0.5 * t,
+                        azimuth: 1.0 + t,
+                        roll: 0.0,
+                        time_ms: 4.0 * f64::from(i),
+                    }
+                })
+                .collect();
+            let mut dabs = Vec::new();
+            for batch in samples.chunks(door::SAMPLES_A_CALL) {
+                dabs.extend(calls.add(&mut copy, stroke, &door::samples_record(batch)).unwrap());
+            }
+            dabs.extend(calls.end(&mut copy, stroke).unwrap());
+            count += dabs.len();
+            words.extend(dabs.iter().flat_map(|d| d.words));
+        }
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    (names, count, super::super::package::sha256(&bytes))
+}
+
+#[test]
+fn brush_sets_come_in_through_the_brush_engine_plugin_and_draw_as_procraft_draws_them() {
+    // the engine's dabs, as ProCraft's side has them, on either engine
+    let (names, count, digest) = brush_engine_dabs();
+    println!(
+        "the brush engine laid {count} dabs for {} brushes on the {:?}: {digest}",
+        names.len(),
+        craft_plugin_host::runtime::preferred()
+    );
+    assert_eq!(names.len(), PROCRAFT_DIAMETERS.len(), "{names:?}");
+    assert_eq!(count, 10_760, "the dabs ProCraft's side has");
+    assert_eq!(digest, BRUSH_ENGINE_DABS, "the brush engine's dabs");
+    // through the app: the plugin the app comes with, turned on
+    let dir = store("brush-engine");
+    let only: Vec<(&str, &[u8])> =
+        crate::plugins::bundled::BUNDLED.iter().filter(|(n, _)| *n == "brush-engine").copied().collect();
+    let plugins = Plugins::kept_in(Some(dir.clone()), &only);
+    let session = Session::with_canvas(200, 120, 24);
+    session.use_plugins(Arc::clone(&plugins));
+    assert_eq!(plugins.set_on(BRUSH_ENGINE.into(), true), None);
+    assert!(wait_for(Duration::from_secs(60), || !plugins.engines.engines().is_empty()), "its door opened");
+    let card = plugins.plugins().into_iter().find(|p| p.id == BRUSH_ENGINE).unwrap();
+    assert!(
+        card.adds.iter().any(|a| a == "a brush engine for .brush, .brushset, .brushlibrary files"),
+        "{:?}",
+        card.adds
+    );
+    // the files it reads offered where brush files are picked
+    for ending in ["brush", "brushset", "brushlibrary"] {
+        assert!(plugins.brush_endings().iter().any(|e| e == ending), "{ending}: {:?}", plugins.brush_endings());
+    }
+    // each set: the app reads it too, the engine's brushes join its own by name
+    for (name, file) in SETS {
+        assert!(session.import_brushes(file.to_vec(), name.into()).is_ok(), "{name}");
+    }
+    let joined = {
+        let st = session.shared.state.lock();
+        let lib = st.editor.library();
+        names
+            .iter()
+            .filter(|n| {
+                lib.collections.iter().flat_map(|c| &c.brushes).any(|b| b.name == **n && Binding::of(b).is_some())
+            })
+            .count()
+    };
+    assert_eq!(joined, names.len(), "every brush the engine made is in the library, drawn by it");
+    // a few of them drawn by the engine, as the app read them with it off
+    let mut drawn = Vec::new();
+    for name in ["Hearts", "Chisel Nib", "Pixel"] {
+        let binding = pick_engine_brush(&session, name);
+        assert!(wait_for(Duration::from_secs(20), || plugins.engines.look_settled(&binding)), "{name}'s look");
+        session.shared.state.lock().editor.set_colour(Rgba::BLACK);
+        let on = draw(&session, 60.0);
+        assert!(on.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "{name} drew");
+        drawn.push((name, on));
+    }
+    let host = plugins.host(BRUSH_ENGINE).unwrap();
+    assert_eq!(plugins.set_on(BRUSH_ENGINE.into(), false), None);
+    assert!(wait_for(Duration::from_secs(10), || host.has_ended()));
+    for (name, on) in drawn {
+        pick_engine_brush(&session, name);
+        let off = draw(&session, 60.0);
+        assert_ne!(off, on, "{name}: drawn by the engine, not as the app read it");
+    }
+    plugins.stop_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}

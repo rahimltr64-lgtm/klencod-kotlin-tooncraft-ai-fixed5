@@ -1,0 +1,29 @@
+[package]
+name = "tooncraft-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "ToonCraft's animation and drawing engine: the document model, strokes and timing (no GPU, no platform code)"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+miniz_oxide = { workspace = true }
+i_overlay = { workspace = true }
+# Mesh effects: the Delaunay triangles between their points.
+delaunator = { workspace = true }
+# Text layers' fonts: their glyphs, metrics, names, colour layers and pictures. (Variable fonts on:
+# another crate of the desktop build turns it on, and it changes the colour tables' calls.)
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout", "variable-fonts"] }
+# Text layers' shaping (ligatures, joining forms, marks, kerning), the bidirectional algorithm and
+# each character's script.
+harfrust = { version = "0.12", default-features = false, features = ["std"] }
+unicode-bidi = { version = "0.3", default-features = false, features = ["std", "hardcoded-data"] }
+unicode-script = "0.5"
+# SVG files taken in as path layers: the file read into shapes (no text, no pictures, no fonts).
+usvg = { version = "0.50", default-features = false }
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }

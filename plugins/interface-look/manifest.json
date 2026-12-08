@@ -1,0 +1,12 @@
+{
+  "id": "io.github.artcraftandroid.interface-look",
+  "name": "Interface Look",
+  "version": "1.0.0",
+  "apps": {
+    "tooncraft": "0.0.1"
+  },
+  "api": 1,
+  "author": "ToonCraft",
+  "repo": "artcraft-android/tooncraft",
+  "description": "Colours the interface your way: an accent colour of your own, and the area round the canvas."
+}

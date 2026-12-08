@@ -1,0 +1,133 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- the Audio Recording sheet -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- plugins' requests (http.request in docs/plugins.md); the app itself makes none -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
+        android:largeHeap="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:supportsRtl="false"
+        android:theme="@style/Theme.ToonCraft">
+
+        <!-- configuration changes are handled in place: the canvas and its GPU state stay -->
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustNothing">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- PSDs opened with the app from another one, or shared to it -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="image/vnd.adobe.photoshop" />
+                <data android:mimeType="image/x-photoshop" />
+                <data android:mimeType="image/psd" />
+                <data android:mimeType="application/x-photoshop" />
+                <data android:mimeType="application/photoshop" />
+                <data android:mimeType="application/psd" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/vnd.adobe.photoshop" />
+                <data android:mimeType="image/x-photoshop" />
+                <data android:mimeType="image/psd" />
+                <data android:mimeType="application/x-photoshop" />
+                <data android:mimeType="application/photoshop" />
+                <data android:mimeType="application/psd" />
+            </intent-filter>
+            <!-- projects, brushes, brush collections, palettes, other apps' brush files and fonts
+                 opened with the app from another one or shared to it: the system has no type of its
+                 own for most of them, so they come as plain data (or as a zip, JSON, a database or a
+                 font); what isn't one of them is told when it is taken in -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/zip" />
+                <data android:mimeType="application/x-zip-compressed" />
+                <data android:mimeType="application/json" />
+                <data android:mimeType="application/x-sqlite3" />
+                <data android:mimeType="application/vnd.sqlite3" />
+                <data android:mimeType="application/x-tooncraft-project" />
+                <data android:mimeType="font/ttf" />
+                <data android:mimeType="font/otf" />
+                <data android:mimeType="font/collection" />
+                <data android:mimeType="font/sfnt" />
+                <data android:mimeType="application/x-font-ttf" />
+                <data android:mimeType="application/x-font-otf" />
+                <data android:mimeType="application/font-sfnt" />
+                <data android:mimeType="application/vnd.ms-opentype" />
+            </intent-filter>
+            <!-- the same files by their endings, where the system gives a file's path -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="file" />
+                <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.tsproj" />
+                <data android:pathPattern=".*\\..*\\.tsproj" />
+                <data android:pathPattern=".*\\.tsbrush" />
+                <data android:pathPattern=".*\\..*\\.tsbrush" />
+                <data android:pathPattern=".*\\.tsbrushes" />
+                <data android:pathPattern=".*\\..*\\.tsbrushes" />
+                <data android:pathPattern=".*\\.palette" />
+                <data android:pathPattern=".*\\..*\\.palette" />
+                <data android:pathPattern=".*\\.abr" />
+                <data android:pathPattern=".*\\..*\\.abr" />
+                <data android:pathPattern=".*\\.brush" />
+                <data android:pathPattern=".*\\..*\\.brush" />
+                <data android:pathPattern=".*\\.brushset" />
+                <data android:pathPattern=".*\\..*\\.brushset" />
+                <data android:pathPattern=".*\\.kpp" />
+                <data android:pathPattern=".*\\..*\\.kpp" />
+                <data android:pathPattern=".*\\.bundle" />
+                <data android:pathPattern=".*\\..*\\.bundle" />
+                <data android:pathPattern=".*\\.gbr" />
+                <data android:pathPattern=".*\\..*\\.gbr" />
+                <data android:pathPattern=".*\\.gih" />
+                <data android:pathPattern=".*\\..*\\.gih" />
+                <data android:pathPattern=".*\\.vbr" />
+                <data android:pathPattern=".*\\..*\\.vbr" />
+                <data android:pathPattern=".*\\.sut" />
+                <data android:pathPattern=".*\\..*\\.sut" />
+                <data android:pathPattern=".*\\.sutg" />
+                <data android:pathPattern=".*\\..*\\.sutg" />
+                <data android:pathPattern=".*\\.ttf" />
+                <data android:pathPattern=".*\\.otf" />
+                <data android:pathPattern=".*\\.ttc" />
+            </intent-filter>
+        </activity>
+
+        <!-- hands exported project files to the share sheet -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/shared_files" />
+        </provider>
+    </application>
+</manifest>

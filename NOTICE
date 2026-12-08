@@ -1,0 +1,60 @@
+ToonCraft
+Copyright (c) 2026 ArtCraft Team and the ToonCraft contributors.
+Licensed under the MIT License or the Apache License, Version 2.0, at your option
+(LICENSE-MIT, LICENSE-APACHE).
+
+Stock brushes
+
+- The stock brush library (crates/core/src/stock_brushes.rs, built by crates/core/src/stock.rs) is
+  ToonCraft's own: each brush is a variant of a familiar default brush type, its settings modelled
+  on that type and every value moved by 1% to 3%, so each brush differs from the type it follows;
+  the brushes have names of our own. Their shapes and grains are drawn for ToonCraft in code. No
+  brush file, picture or preview from elsewhere is included. See docs/stock-brushes.md.
+
+Third-party material
+
+The Inter typeface by The Inter Project Authors (SIL Open Font License 1.1, assets/fonts/Inter-OFL.txt)
+is bundled as the interface font and built into crates/engine as the font text layers are drawn in.
+Every asset added goes in ATTRIBUTION.md with its author, source and licence.
+
+Libraries
+
+The Android app (android, with crates/core) uses:
+
+- UniFFI (https://github.com/mozilla/uniffi-rs) — MPL-2.0: the uniffi crate in the library, and the
+  generator of the Kotlin bindings (generated at build time, not committed).
+- JNA (https://github.com/java-native-access/jna) — Apache-2.0 (dual-licensed with LGPL-2.1; used
+  under Apache-2.0).
+- AndroidX, Jetpack Compose and Material 3 — Apache-2.0.
+
+The desktop app (desktop, with crates/core) uses egui, egui-winit and egui-wgpu (MIT OR
+Apache-2.0), winit (Apache-2.0) and wgpu (MIT OR Apache-2.0).
+
+The desktop app (desktop) uses cpal (Apache-2.0, https://github.com/RustAudio/cpal) with
+dasp_sample and its platform crates (MIT OR Apache-2.0) for sound output and the microphone.
+
+Both apps (crates/engine) use i_overlay (MIT OR Apache-2.0) with i_float, i_shape, i_tree and
+i_key_sort (MIT), all by Nail Sharipov (https://github.com/iShape-Rust), to join and cut vector
+shapes.
+
+Both apps (crates/engine) use delaunator (ISC, https://github.com/mourner/delaunator-rs) to lay
+the triangles between the points of mesh effects.
+
+Both apps (crates/engine) use ttf-parser (MIT OR Apache-2.0, https://github.com/harfbuzz/ttf-parser)
+to read the fonts text layers are drawn in: their glyphs, metrics, names, colour layers and
+pictures.
+
+Both apps (crates/engine) shape text layers with harfrust (MIT, https://github.com/harfbuzz/harfrust,
+the HarfBuzz shaping algorithm in Rust) with read-fonts and font-types (MIT OR Apache-2.0,
+https://github.com/googlefonts/fontations), and put right-to-left and mixed text in order with
+unicode-bidi (MIT OR Apache-2.0, https://github.com/servo/unicode-bidi) and unicode-script (MIT OR
+Apache-2.0, https://github.com/unicode-rs/unicode-script).
+
+Both apps (crates/core) use image (MIT OR Apache-2.0, https://github.com/image-rs/image) with png,
+zune-jpeg, gif, image-webp, tiff, moxcms and their own dependencies (MIT, Apache-2.0, Zlib or BSD),
+to read the pictures taken into the Library.
+
+Both apps (crates/engine) use usvg (Apache-2.0 OR MIT, https://github.com/linebender/resvg) to read
+the SVG files taken in as path layers, with roxmltree, svgtypes, simplecss, kurbo, data-url and
+siphasher (MIT OR Apache-2.0), strict-num, imagesize, float-cmp and pico-args (MIT), and
+tiny-skia-path (BSD-3-Clause) with arrayref (BSD-2-Clause).

@@ -1,0 +1,448 @@
+// The ToonCraft plugin interface, version 1, described once for every language (docs/plugins.md,
+// "Other languages").
+//
+// This is the source of truth for ToonCraft's methods of `craft@1` (also named `tooncraft@1`). Plugins don't use the component model's canonical
+// ABI: the app lowers this world to a small core-WebAssembly ABI that every engine runs:
+//
+// - each function `f(a: A, b: B) -> result<R, error>` of interface `i` is called as
+//   `call("i.f", {"a": A, "b": B})` (names in snake_case: `set-rect` is `set_rect`), its arguments
+//   and its answer as JSON (a lone value inside an object of one field: `{"id": 4}`); an `option`
+//   left out is `none`;
+// - the functions of `pixels`, `masks` and `log` are core functions of their own (bulk bytes, no
+//   JSON);
+// - the guest's exports are `craft_alloc`, `craft_start`, `craft_message` (a `message` as JSON) and
+//   `craft_stop` (`tooncraft_…` for a module importing `tooncraft@1`).
+//
+// Only ever add to it: a new function, a new optional field, a new case at the end of a variant or
+// enum. Never remove or change one. A change that can't be made that way goes into `@2`, and the app
+// keeps giving `@1`.
+
+package tooncraft:plugin@1.0.0;
+
+interface types {
+    /// What went wrong with a call. `code` is one of: unknown-method, bad-arguments, no-document,
+    /// not-found, refused, unsupported, too-big.
+    record error {
+        code: string,
+        message: string,
+    }
+
+    /// A row, a drawing or a drawing layer, by the id the project gives it (never 0).
+    type id = u64;
+
+    /// A colour, 0xRRGGBB.
+    type rgb = u32;
+}
+
+interface app {
+    use types.{error};
+
+    record info {
+        /// The app plugins run in: tooncraft.
+        app: string,
+        version: string,
+        api: list<u32>,
+        /// android, ios, windows, macos or linux.
+        platform: string,
+    }
+
+    info: func() -> result<info, error>;
+    /// Every value of the app's own features a plugin may hold (JSON: key, words, kind, least,
+    /// most, usual, held, value).
+    values: func() -> result<string, error>;
+    /// Holds `key` at `value` (JSON: true or false for a switch, a whole number in its range)
+    /// while it runs.
+    hold: func(key: string, value: string) -> result<_, error>;
+    /// Lets go of `key`: the app's usual comes back unless another plugin holds it.
+    release: func(key: string) -> result<bool, error>;
+}
+
+interface view {
+    use types.{error};
+
+    /// How far the canvas is turned on the screen, in radians.
+    get: func() -> result<f32, error>;
+    /// The canvas turned to `turn` radians.
+    set: func(turn: option<f32>) -> result<_, error>;
+}
+
+interface commands {
+    use types.{error};
+
+    record command {
+        name: string,
+        label: string,
+        group: string,
+        args: list<string>,
+    }
+
+    /// Every command: the app's (docs/plugin-commands-1.txt) and the plugins' own.
+    %list: func() -> result<list<command>, error>;
+    /// Runs one as if the person had pressed its key; `args` is a JSON object.
+    run: func(name: string, args: option<string>) -> result<_, error>;
+    /// Adds one of the plugin's own, run as `<plugin id>:<name>`.
+    register: func(name: string, label: string, group: option<string>) -> result<string, error>;
+}
+
+interface document {
+    use types.{error};
+
+    record info {
+        open: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+        /// The current frame, from 1, and how many the scene has.
+        frame: u32,
+        frames: u32,
+        scene: u32,
+        scenes: u32,
+        revision: u64,
+    }
+
+    info: func() -> result<info, error>;
+    /// A project (by its id; none: the one open) written whole as Share hands it out (`format`
+    /// `document`, the project file), to a file of its own folder or a granted one (`to`, as
+    /// `files.copy` names a place), else answered in base64: what it held as it was written (its
+    /// revision) and the file's extension. `busy` while it is being saved.
+    %export: func(document: option<string>, format: option<string>, to: option<string>) -> result<string, error>;
+}
+
+/// The projects screen's projects: each by the project's own id (its file keeps it through renames
+/// and moves), its name, Share's file name and extension, a revision that changes only when what it
+/// holds does, whether it is open, the folder it is in.
+interface gallery {
+    use types.{error};
+
+    %list: func(document: option<string>) -> result<string, error>;
+    /// A project file (in its own folder or a granted one, or in base64 with `file` naming it)
+    /// brought in new at the top, beside another or in another's place (`busy` while that one is
+    /// open), named as it came, `name`d, or with a `suffix` after its name.
+    %import: func(path: option<string>, folder: option<string>, data: option<string>, file: option<string>, beside: option<string>, replace: option<string>, name: option<string>, suffix: option<string>) -> result<string, error>;
+}
+
+interface rows {
+    use types.{error, id};
+
+    record row {
+        id: id,
+        name: string,
+        /// animation, group, camera, sound, video or transform.
+        kind: string,
+        visible: bool,
+        locked: bool,
+        opacity: f32,
+        alpha-lock: bool,
+        onion-skin: bool,
+        depth: u32,
+        current: bool,
+        drawings: u32,
+    }
+
+    /// Every row of the open scene's timeline, the top one first.
+    %list: func() -> result<list<row>, error>;
+    /// A new animation row above the selected one, selected: its id.
+    add: func(name: option<string>) -> result<id, error>;
+    select: func(id: id) -> result<_, error>;
+    delete: func(id: id) -> result<_, error>;
+    set: func(id: id, name: option<string>, visible: option<bool>, locked: option<bool>, opacity: option<f32>, onion-skin: option<bool>, alpha-lock: option<bool>) -> result<_, error>;
+}
+
+interface drawings {
+    use types.{error, id};
+
+    record drawing {
+        id: id,
+        start: u32,
+        length: u32,
+        layers: u32,
+    }
+
+    /// The drawings of a row (the selected one if none), in order.
+    %list: func(row: option<id>) -> result<list<drawing>, error>;
+    /// A blank drawing on the selected row at the current frame: its id.
+    add: func() -> result<id, error>;
+}
+
+interface layers {
+    use types.{error, id};
+
+    record layer {
+        id: id,
+        name: string,
+        /// pixel, vector, group, symbol, path, text or other.
+        kind: string,
+        visible: bool,
+        locked: bool,
+        opacity: f32,
+        alpha-lock: bool,
+        depth: u32,
+        current: bool,
+        row: id,
+        drawing: id,
+        width: u32,
+        height: u32,
+    }
+
+    /// The layers of a row's drawing at a frame (the selected row and the current frame if none),
+    /// the top one first; none on an empty frame.
+    %list: func(row: option<id>, frame: option<u32>) -> result<list<layer>, error>;
+    /// A new pixel layer above the selected one in the current drawing: its id.
+    add: func(name: option<string>) -> result<id, error>;
+    select: func(id: id) -> result<_, error>;
+    delete: func(id: id) -> result<_, error>;
+    duplicate: func(id: id) -> result<id, error>;
+    set: func(id: id, name: option<string>, visible: option<bool>, locked: option<bool>, opacity: option<f32>, alpha-lock: option<bool>) -> result<_, error>;
+}
+
+/// Pixels of a pixel layer, premultiplied RGBA8, rows from the top: core functions, no JSON.
+interface pixels {
+    use types.{id};
+
+    read-pixels: func(layer: id, x: s32, y: s32, w: s32, h: s32) -> option<list<u8>>;
+    write-pixels: func(layer: id, x: s32, y: s32, w: s32, h: s32, pixels: list<u8>) -> bool;
+}
+
+interface selection {
+    use types.{error};
+
+    record state {
+        active: bool,
+        /// x, y, w, h in canvas pixels.
+        bounds: option<tuple<s32, s32, s32, s32>>,
+    }
+
+    get: func() -> result<state, error>;
+    set-rect: func(x: f32, y: f32, w: f32, h: f32, ellipse: option<bool>) -> result<_, error>;
+    clear: func() -> result<_, error>;
+    invert: func() -> result<_, error>;
+}
+
+/// The selection's bytes, one a pixel (0 out, 255 in): core functions, no JSON.
+interface masks {
+    read-mask: func(x: s32, y: s32, w: s32, h: s32) -> option<list<u8>>;
+    write-mask: func(x: s32, y: s32, w: s32, h: s32, mask: list<u8>) -> bool;
+}
+
+interface brush {
+    use types.{error};
+
+    record state {
+        /// Canvas pixels across, and strength 0..1, as the sliders.
+        size: f32,
+        strength: f32,
+        tool: string,
+    }
+
+    get: func() -> result<state, error>;
+    set: func(size: option<f32>, strength: option<f32>) -> result<_, error>;
+    /// The current brush's data, in base64, if the plugin's own brush engine made it (its studio
+    /// reads it); and the brush keeping `data` from now on, its look asked again.
+    data: func() -> result<string, error>;
+    set-data: func(data: string) -> result<_, error>;
+}
+
+interface colour {
+    use types.{error, rgb};
+
+    get: func() -> result<rgb, error>;
+    set: func(rgb: rgb) -> result<_, error>;
+}
+
+interface tool {
+    use types.{error};
+
+    /// pointer, selection, brush, eraser, smudge, fill, pipette, text, path, bone or mesh.
+    get: func() -> result<string, error>;
+    set: func(tool: string) -> result<bool, error>;
+}
+
+interface ui {
+    use types.{error, rgb};
+
+    /// A row that runs one of the commands; `place` is card, menu, row, drawing or layer.
+    menu-item: func(id: string, label: string, command: string, place: option<string>) -> result<string, error>;
+    remove-menu-item: func(id: string) -> result<bool, error>;
+    /// A panel of rows (a JSON list: slider, switch, choice, colours, text, button).
+    show-panel: func(id: string, title: string, rows: string) -> result<_, error>;
+    close-panel: func() -> result<_, error>;
+    notice: func(text: string) -> result<_, error>;
+    /// Its settings on its card (a JSON list: switch, slider, colour).
+    settings: func(rows: string) -> result<_, error>;
+    /// The interface's accent colour and the area round the canvas; none for the app's own.
+    look: func(accent: option<rgb>, surround: option<rgb>) -> result<_, error>;
+}
+
+interface settings {
+    use types.{error};
+
+    /// Its settings' values, by key, as JSON.
+    get: func() -> result<string, error>;
+}
+
+interface events {
+    use types.{error};
+
+    /// stroke.end, layer.add, layer.change, document.open, document.save, colour.change,
+    /// tool.change, frame.change, export.done, gallery.open, document.close.
+    subscribe: func(events: list<string>) -> result<_, error>;
+    unsubscribe: func(events: list<string>) -> result<_, error>;
+}
+
+interface storage {
+    use types.{error};
+
+    /// Any JSON value, kept with the plugin (1 MiB in all).
+    get: func(key: string) -> result<option<string>, error>;
+    set: func(key: string, value: string) -> result<_, error>;
+    delete: func(key: string) -> result<_, error>;
+    keys: func() -> result<list<string>, error>;
+}
+
+interface files {
+    use types.{error};
+
+    record entry {
+        name: string,
+        folder: bool,
+        size: u64,
+    }
+
+    /// Its own `data/` folder; data in base64. With `folder` (a folder control's key on its card),
+    /// that folder outside the app, as someone picked it (one file's name as `path`, at most 256 MiB).
+    read: func(path: string, folder: option<string>) -> result<string, error>;
+    write: func(path: string, data: string, folder: option<string>) -> result<_, error>;
+    delete: func(path: string) -> result<bool, error>;
+    %list: func(path: option<string>, folder: option<string>) -> result<list<entry>, error>;
+    /// A file in a folder granted to it named `to` (never over one there).
+    rename: func(folder: string, path: string, to: string) -> result<_, error>;
+    /// The folders granted to it: each its key (as `folder`) and what it is called.
+    folders: func() -> result<list<tuple<string, string>>, error>;
+    /// A file copied whole between its own folder and its granted ones (each `{ path }` or
+    /// `{ folder, path }`), never through its memory.
+    copy: func(%from: string, to: string) -> result<string, error>;
+    /// What it keeps of a granted folder (any JSON; gone when another folder is picked there).
+    note: func(folder: string) -> result<string, error>;
+    set-note: func(folder: string, note: string) -> result<_, error>;
+    /// A file the person picks, copied into `data/picked/` and told as a `picked` message.
+    pick: func(accept: option<list<string>>) -> result<u64, error>;
+}
+
+interface assets {
+    use types.{error};
+
+    /// A file from its package's `assets/`, base64.
+    read: func(path: string) -> result<string, error>;
+}
+
+interface timers {
+    use types.{error};
+
+    after: func(ms: f64) -> result<u64, error>;
+    every: func(ms: f64) -> result<u64, error>;
+    cancel: func(timer: u64) -> result<bool, error>;
+}
+
+interface http {
+    use types.{error};
+
+    /// The answer comes as an `http` message.
+    request: func(method: option<string>, url: string, headers: option<list<tuple<string, string>>>, body: option<string>) -> result<u64, error>;
+}
+
+interface filters {
+    use types.{error};
+
+    /// A filter in the filter menus; applied, the plugin is sent a `filter` message with the layers
+    /// it goes over and its settings' values (`rows`: a JSON list of switch, slider, colour).
+    register: func(id: string, label: string, rows: option<string>) -> result<string, error>;
+    unregister: func(id: string) -> result<bool, error>;
+}
+
+interface brushes {
+    use types.{error};
+
+    /// A brush file of a kind the app reads, base64, taken into the brush library.
+    %import: func(name: string, data: string) -> result<_, error>;
+    /// A brush engine: brush files ending in `accepts` that are imported go to the plugin first, as
+    /// a `brush_file` message.
+    engine: func(id: string, label: string, accepts: list<string>) -> result<_, error>;
+}
+
+/// Doors: the app asking the plugin on its own paths, where nothing may wait for the plugin's thread,
+/// through a copy of its code of its own (`brush_engine`: a brush file imported, a brush's look and
+/// each stroke's dabs, the exports `docs/plugins.md` lists). A door no app has is `not_found`; one
+/// this app hasn't, `unsupported`.
+interface doors {
+    use types.{error};
+
+    open: func(door: string) -> result<_, error>;
+    close: func(door: string) -> result<_, error>;
+    %list: func() -> result<list<string>, error>;
+}
+
+interface keys {
+    use types.{error};
+
+    record binding {
+        key: string,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        command: string,
+        shows: string,
+    }
+
+    /// Keys the app's own don't use, bound to a command.
+    bind: func(key: string, ctrl: option<bool>, shift: option<bool>, alt: option<bool>, command: string) -> result<string, error>;
+    unbind: func(key: string, ctrl: option<bool>, shift: option<bool>, alt: option<bool>) -> result<bool, error>;
+    %list: func() -> result<list<binding>, error>;
+}
+
+/// A line in the app's log: a core function.
+interface log {
+    log: func(level: u32, text: string);
+}
+
+/// What the plugin gives the app.
+interface guest {
+    /// Called once as it's turned on: registers its commands, menu items, settings, filters, and
+    /// subscribes to events. 0 means started.
+    start: func() -> s32;
+    /// One message, as JSON: command, event, panel, panel_closed, setting, filter, brush_file,
+    /// timer, http, picked, folder.
+    message: func(text: string) -> s32;
+    /// Optional: called before it's turned off.
+    stop: func();
+}
+
+world plugin {
+    import app;
+    import view;
+    import commands;
+    import document;
+    import rows;
+    import drawings;
+    import layers;
+    import pixels;
+    import selection;
+    import masks;
+    import brush;
+    import colour;
+    import tool;
+    import ui;
+    import settings;
+    import events;
+    import storage;
+    import files;
+    import assets;
+    import timers;
+    import http;
+    import filters;
+    import brushes;
+    import doors;
+    import gallery;
+    import keys;
+    import log;
+    export guest;
+}

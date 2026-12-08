@@ -1,0 +1,12 @@
+{
+  "id": "io.github.artcraftandroid.keyboard-shortcuts",
+  "name": "Keyboard Shortcuts",
+  "version": "1.0.0",
+  "apps": {
+    "tooncraft": "0.0.1"
+  },
+  "api": 1,
+  "author": "ToonCraft",
+  "repo": "artcraft-android/tooncraft",
+  "description": "More keys: any free key bound to any command by name, and ready-made keys for rows, layers and turning the view."
+}

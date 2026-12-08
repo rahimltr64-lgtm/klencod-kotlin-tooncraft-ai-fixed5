@@ -1,0 +1,12 @@
+{
+  "id": "io.github.artcraftandroid.stamp-brushes",
+  "name": "Stamp Brushes",
+  "version": "1.0.0",
+  "apps": {
+    "tooncraft": "0.0.1"
+  },
+  "api": 1,
+  "author": "ToonCraft",
+  "repo": "artcraft-android/tooncraft",
+  "description": "Comes with a collection of stamp brushes: stars, hearts, triangles, dots and diamonds scattered along the stroke."
+}

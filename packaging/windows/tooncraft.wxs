@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ToonCraft's Windows installer (WiX v5 with its UI and Util extensions), built by package.ps1:
+
+    wix build tooncraft.wxs -arch x64 -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext
+      -d Version=0.0.1 -d DisplayVersion=0.0.1-beta -d BinDir=... -d IconPath=... -o out.msi
+
+  For every user of the machine, with a wizard: Welcome, the install folder (Program Files\ToonCraft
+  at first, then wherever the last version went), Ready, progress, and Finish with a ticked
+  "Launch ToonCraft". It installs tooncraft.exe, the licence files and a Start menu shortcut. A
+  newer version takes an older one's place, and so does a build of the same version (each test
+  build replaces the last).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <!-- Never change the UpgradeCode: it is what lets a new installer replace an earlier one. -->
+  <Package Name="ToonCraft" Manufacturer="ArtCraft Team" Version="$(var.Version)"
+           UpgradeCode="3F8B442B-2BF9-4DDE-B424-762462FB26B4" Scope="perMachine" Compressed="yes"
+           Language="1033">
+    <SummaryInformation Description="ToonCraft: draw and animate" Manufacturer="ArtCraft Team" />
+    <!-- the same numbers again: one build after another of a version replaces the last -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of ToonCraft is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- an advertised shortcut to an .exe takes an icon whose id ends in .exe (ICE50) -->
+    <Icon Id="ToonCraftIcon.exe" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="ToonCraftIcon.exe" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/bearcraft-studios/tooncraft" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/bearcraft-studios/tooncraft/issues" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="ToonCraft" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <!-- an upgrade goes where the version before it went (kept by the App component) -->
+    <Property Id="INSTALLFOLDER">
+      <RegistrySearch Id="PreviousInstallFolder" Root="HKLM" Key="Software\ToonCraft" Name="InstallDir" Type="raw" />
+    </Property>
+
+    <Feature Id="Main" Title="ToonCraft" Level="1">
+      <ComponentGroupRef Id="ToonCraftFiles" />
+    </Feature>
+
+    <!-- the install folder wizard without its licence page (MIT OR Apache-2.0: nothing to accept) -->
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UI>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="NOT Installed" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchToonCraft"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+    </UI>
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="ToonCraft $(var.DisplayVersion) is installed. You can start it any time from the Start menu." />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch ToonCraft" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#ToonCraftExe]" />
+    <!-- in the wizard's own (unelevated) process, so the app starts as the user -->
+    <CustomAction Id="LaunchToonCraft" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixShellExec"
+                  Impersonate="yes" Return="ignore" />
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="ToonCraftFiles" Directory="INSTALLFOLDER">
+      <Component Id="App" Guid="832EB894-967C-43E5-97D4-61E23AA7D868">
+        <File Id="ToonCraftExe" Source="$(var.BinDir)\tooncraft.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="ToonCraft"
+                    Description="Draw and animate" WorkingDirectory="INSTALLFOLDER" Advertise="yes"
+                    Icon="ToonCraftIcon.exe" IconIndex="0" />
+        </File>
+        <RegistryValue Root="HKLM" Key="Software\ToonCraft" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
+      </Component>
+      <Component Id="LicenseMit"><File Source="$(var.BinDir)\LICENSE-MIT" /></Component>
+      <Component Id="LicenseApache"><File Source="$(var.BinDir)\LICENSE-APACHE" /></Component>
+      <Component Id="Notice"><File Source="$(var.BinDir)\NOTICE" /></Component>
+      <Component Id="Attribution"><File Source="$(var.BinDir)\ATTRIBUTION.md" /></Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

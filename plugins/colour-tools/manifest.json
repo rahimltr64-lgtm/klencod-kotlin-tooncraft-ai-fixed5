@@ -1,0 +1,12 @@
+{
+  "id": "io.github.artcraftandroid.colour-tools",
+  "name": "Colour Tools",
+  "version": "1.0.0",
+  "apps": {
+    "tooncraft": "0.0.1"
+  },
+  "api": 1,
+  "author": "ToonCraft",
+  "repo": "artcraft-android/tooncraft",
+  "description": "Colour harmonies of the colour you paint with and the colours you used last, and colour filters for a layer or a frame."
+}

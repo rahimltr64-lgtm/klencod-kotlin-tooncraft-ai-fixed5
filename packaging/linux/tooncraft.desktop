@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ToonCraft
+GenericName=Animation
+Comment=Draw and animate
+Exec=tooncraft %f
+Icon=tooncraft
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;
+Keywords=animation;animate;cartoon;draw;frames;

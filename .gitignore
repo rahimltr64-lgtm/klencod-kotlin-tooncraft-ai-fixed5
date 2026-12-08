@@ -1,0 +1,29 @@
+# Rust
+/target/
+/dist/
+**/*.rs.bk
+
+# Gradle and Android (android/)
+.gradle/
+.kotlin/
+build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+
+# JVM crash reports
+hs_err_pid*.log
+replay_pid*.log
+
+# editors and systems
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Python (tools/)
+__pycache__/

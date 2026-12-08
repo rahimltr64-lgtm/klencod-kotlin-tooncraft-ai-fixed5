@@ -1,0 +1,67 @@
+[package]
+name = "tooncraft-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "ToonCraft on the desktop (Windows, macOS, Linux): a thin egui interface over the same core"
+
+[features]
+# scripted input for test runs (TOONCRAFT_DRIVE)
+drive = []
+
+[[bin]]
+name = "tooncraft"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+tooncraft-core = { workspace = true }
+log = { workspace = true }
+env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
+egui = { version = "0.37", features = ["default_fonts"] }
+egui-winit = "0.37"
+egui-wgpu = { version = "0.37", default-features = false }
+winit = "0.30"
+# the backends the window's device may use (egui-wgpu's is the same release)
+wgpu = { workspace = true }
+pollster = { workspace = true }
+# the headless snapshot (--snapshot) writes a PNG
+png = "0.18"
+# the system's file pickers (Import, Export on the projects screen)
+rfd = "0.17"
+# sound output and the microphone (WASAPI, Core Audio, ALSA)
+cpal = "0.16"
+# pictures copied in other apps (the system's clipboard; egui's own reads only text)
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+
+# movies through the system's own H.264 encoder (Media Foundation); the user's locale; the memory and free space, for
+# the log; a crash in native code written to the log with the file it happened in; a pen's pointer messages (which
+# pointers are pens, their pressure, lean and lifts) and the system's pen gestures turned off
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Media_MediaFoundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Variant", "Win32_UI_Controls", "Win32_UI_Input_Pointer", "Win32_UI_WindowsAndMessaging"] }
+
+# a crash in native code written to the log (its signal's handlers)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# a pen on Wayland, which winit doesn't read: the tablet protocol on winit's own connection (the
+# versions winit already brings in)
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+rustix = { version = "1", default-features = false, features = ["std", "event"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { workspace = true, features = ["metal"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+# projects made in tests (a symbol with markers, written and opened as a file would be)
+[dev-dependencies]
+tooncraft-engine = { workspace = true }
